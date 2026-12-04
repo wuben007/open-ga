@@ -39,9 +39,10 @@ docker run -d --name rg --network host -v /data/rg:/data rg:latest
 或直接拉取已发布的镜像（amd64 / arm64）：
 
 ```bash
-docker pull wuben007/open-ga:latest
+# <dockerhub账号> 即 Secrets 中的 DOCKERHUB_USERNAME
+docker pull <dockerhub账号>/open-ga:latest
 docker run -d --name rg --restart unless-stopped \
-  --network host -v /data/rg:/data wuben007/open-ga:latest
+  --network host -v /data/rg:/data <dockerhub账号>/open-ga:latest
 ```
 
 > 使用 host 网络是为了 go2rtc 的 RTSP 输出与 ONVIF 组播发现。
@@ -160,13 +161,15 @@ go build -o rg.exe ./cmd/rg                    # Windows 构建
 
 **Docker Hub 首次配置**（一次性）：
 
-1. 在 Docker Hub 创建仓库 `wuben007/open-ga`（或修改 `docker.yml` 里的 `DOCKERHUB_IMAGE`）
+1. Docker Hub 仓库默认取「`DOCKERHUB_USERNAME`/open-ga」，工作流首次推送时会自动创建；
+   如需固定仓库名，在仓库 Variables 中设置 `DOCKERHUB_IMAGE`
 2. Docker Hub → Account settings → Security → New Access Token
 3. GitHub 仓库 → Settings → Secrets and variables → Actions，添加：
    - `DOCKERHUB_USERNAME`：Docker Hub 用户名
    - `DOCKERHUB_TOKEN`：上一步生成的访问令牌（不要用登录密码）
 
 未配置 Secrets 时，镜像仍会推送到 GHCR（`ghcr.io/wuben007/open-ga`），Docker Hub 步骤自动跳过。
+Token 需具备 **Read & Write** 权限，否则推送会报 `insufficient_scope`。
 
 **发行新版本**：
 
