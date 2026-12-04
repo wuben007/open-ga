@@ -26,9 +26,22 @@ import (
 	"rg/web"
 )
 
+// version 由构建时注入：-X main.version=v0.1.0
+var version = "dev"
+
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "-version", "--version", "version":
+			fmt.Println("rg " + version)
+			return
+		}
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
+	logger.Info("RG 取流网关", "version", version)
+	api.Version = version
 
 	cfgPath := os.Getenv("RG_CONFIG")
 	cfg, err := config.Load(cfgPath)

@@ -27,6 +27,9 @@ import (
 	"rg/internal/store"
 )
 
+// Version 由 main 在启动时注入，用于健康检查展示。
+var Version = "dev"
+
 // Server 管理面 HTTP 服务。
 type Server struct {
 	cfg      *config.Config
@@ -652,7 +655,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		status = "degraded"
 	}
 	writeJSON(w, 200, map[string]any{
-		"status": status, "go2rtc": go2rtcOK, "time": time.Now().UTC().Format(time.RFC3339),
+		"status": status, "go2rtc": go2rtcOK, "version": Version,
+		"time": time.Now().UTC().Format(time.RFC3339),
 	})
 }
 

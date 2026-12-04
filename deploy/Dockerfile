@@ -3,6 +3,7 @@
 FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG VERSION=dev
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -10,10 +11,18 @@ RUN GOPROXY=https://goproxy.cn,direct GOSUMDB=sum.golang.google.cn go mod downlo
 COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     GOPROXY=https://goproxy.cn,direct GOSUMDB=sum.golang.google.cn \
-    go build -trimpath -ldflags="-s -w" -o /out/rg ./cmd/rg
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/rg ./cmd/rg
 
 FROM node:22-alpine
 ARG TARGETARCH
+ARG VERSION=dev
+
+LABEL org.opencontainers.image.title="RG 取流网关" \
+      org.opencontainers.image.description="基于 go2rtc 的家庭监控取流网关，支持和目 CMCC-V1 多路接入" \
+      org.opencontainers.image.source="https://github.com/wuben007/open-ga" \
+      org.opencontainers.image.url="https://github.com/wuben007/open-ga" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
 
 # Node 22 用于 andmu-bridge；chromium 用于 WebCodecs 解码。
 RUN apk add --no-cache ca-certificates tzdata chromium nss freetype harfbuzz \

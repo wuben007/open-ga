@@ -25,12 +25,23 @@
 3. 运行 `rg.exe`，浏览器打开 `http://localhost:8080`
 4. 首次登录：设置管理员账号 → 设置凭据主密码（**务必记住，丢失不可恢复**）
 
+发布包（Release 页下载）解压后直接双击 `start-rg.bat`：自动启用 andmu-bridge、打开管理面。
+包内已含 `rg.exe`、`bridge/andmu-bridge`、README 与 LICENSE。
+
 ### Linux（Docker）
 
 ```bash
 cd deploy
 docker buildx build --platform linux/amd64,linux/arm64 -t rg:latest .
 docker run -d --name rg --network host -v /data/rg:/data rg:latest
+```
+
+或直接拉取已发布的镜像（amd64 / arm64）：
+
+```bash
+docker pull wuben007/open-ga:latest
+docker run -d --name rg --restart unless-stopped \
+  --network host -v /data/rg:/data wuben007/open-ga:latest
 ```
 
 > 使用 host 网络是为了 go2rtc 的 RTSP 输出与 ONVIF 组播发现。
@@ -128,6 +139,7 @@ rg/
   web/                    内嵌前端（embed.FS）
   deploy/Dockerfile
   scripts/build-windows.bat
+  scripts/start-rg.bat    Windows 发布包一键启动
 ```
 
 ## 开发与测试
@@ -138,7 +150,32 @@ cd bridge/andmu-bridge && npm test             # bridge 单元测试（node --te
 go build -o rg.exe ./cmd/rg                    # Windows 构建
 ```
 
-CI（GitHub Actions）在每次推送时执行 `go vet`、`go test` 与 bridge 的 Node 测试。
+## CI / 发布流水线
+
+| 工作流 | 触发 | 产物 |
+|---|---|---|
+| `ci.yml` | 每次 push / PR | `go vet`、`go test`、Windows+Linux 交叉编译检查、bridge 测试 |
+| `release.yml` | 推送 `v*` 标签（或手动触发） | Windows 生产版 `rg-<ver>-windows-amd64.zip`、Linux `amd64/arm64` tar.gz、`checksums.txt`，自动创建 GitHub Release |
+| `docker.yml` | push 到 `main`、推送 `v*` 标签 | `linux/amd64,linux/arm64` 多架构镜像，推送 GHCR 与 Docker Hub |
+
+**Docker Hub 首次配置**（一次性）：
+
+1. 在 Docker Hub 创建仓库 `wuben007/open-ga`（或修改 `docker.yml` 里的 `DOCKERHUB_IMAGE`）
+2. Docker Hub → Account settings → Security → New Access Token
+3. GitHub 仓库 → Settings → Secrets and variables → Actions，添加：
+   - `DOCKERHUB_USERNAME`：Docker Hub 用户名
+   - `DOCKERHUB_TOKEN`：上一步生成的访问令牌（不要用登录密码）
+
+未配置 Secrets 时，镜像仍会推送到 GHCR（`ghcr.io/wuben007/open-ga`），Docker Hub 步骤自动跳过。
+
+**发行新版本**：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+推送标签后自动编译生产版、创建 Release 并推送镜像标签 `0.1.0` / `0.1`。
 
 ## 许可证
 

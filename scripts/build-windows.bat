@@ -16,16 +16,18 @@ if exist "bin\go2rtc.exe" (
 )
 
 echo [2/3] 编译...
+set "VERSION=%~1"
+if "%VERSION%"=="" set "VERSION=dev"
 set GOPROXY=https://goproxy.cn,direct
 set GOSUMDB=sum.golang.google.cn
 set CGO_ENABLED=0
-go build -trimpath -ldflags="-s -w" -o rg.exe ./cmd/rg
+go build -trimpath -ldflags="-s -w -X main.version=%VERSION%" -o rg.exe ./cmd/rg
 if errorlevel 1 (
   echo      编译失败
   goto :eof
 )
 
-echo [3/3] 完成
+echo [3/3] 完成  版本: %VERSION%
 for %%F in (rg.exe) do echo      rg.exe 大小: %%~zF 字节
 echo.
 echo 如需和目 CMCC-V1 接入，请连同 bridge\andmu-bridge 目录一起分发，
