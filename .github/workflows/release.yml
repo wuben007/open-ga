@@ -15,7 +15,7 @@ permissions:
 
 env:
   GO_VERSION: "1.24"
-  VERSION: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || format('dev-{0}', github.sha) }}
+  VERSION: ${{ github.event.inputs.version || (github.ref_type == 'tag' && github.ref_name) || format('dev-{0}', github.sha) }}
 
 jobs:
   windows:
@@ -34,6 +34,7 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
+          mkdir -p dist
           go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rg.exe ./cmd/rg
           ls -lh dist/rg.exe
 
@@ -74,6 +75,7 @@ jobs:
           GOOS: linux
           GOARCH: ${{ matrix.arch }}
         run: |
+          mkdir -p dist
           go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rg ./cmd/rg
 
       - name: 打包
