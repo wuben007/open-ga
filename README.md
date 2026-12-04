@@ -1,0 +1,146 @@
+# RG 取流网关
+
+基于 go2rtc 的家庭视频监控取流网关，对应《RG取流平台 PRD v1.1》。
+
+## 已实现功能
+
+| 模块 | 说明 |
+|---|---|
+| 数据层 | SQLite + WAL，8 张表，纯 Go 驱动（无 CGO） |
+| 凭据加密 | AES-256-GCM，独立 IV，Argon2id 主密码派生，key_version 轮转 |
+| **数据导入导出** | **全量加密归档 `.rgbak`：流、凭据、插件、告警规则/事件、用户、设置、操作日志。支持预览(dry-run)、三种冲突策略、原子导入** |
+| go2rtc 集成 | REST API 注册/删除流，子进程管理，自动恢复已注册流 |
+| **和目 CMCC-V1 接入** | **andmu-bridge：自动登录并发现一个账号下的全部摄像头，逐路转成 HLS 供 go2rtc 读取；支持自动重连与播放器票据刷新** |
+| 告警引擎 | 30s 采样，4 条规则（离线/无数据/低码率/频繁重连），静默期，邮件+Webhook |
+| 管理面 API | 流 CRUD、诊断、健康检查、事件、日志、设置、SP 凭据接口 |
+| Web 界面 | 内嵌单页应用，含导入导出 UI、诊断、密钥管理 |
+| 兼容性校验 | 普通 P2P 设备添加时前置拒绝；`cmcc-v1` 插件走 andmu-bridge 放行 |
+
+## 快速开始
+
+### Windows（单 exe）
+
+1. 从 [go2rtc Releases](https://github.com/AlexxIT/go2rtc/releases) 下载 `go2rtc_windows_amd64.zip`，解压出 `go2rtc.exe` 放到 `bin/`
+2. 双击 `scripts\build-windows.bat`，生成 `rg.exe`
+3. 运行 `rg.exe`，浏览器打开 `http://localhost:8080`
+4. 首次登录：设置管理员账号 → 设置凭据主密码（**务必记住，丢失不可恢复**）
+
+### Linux（Docker）
+
+```bash
+cd deploy
+docker buildx build --platform linux/amd64,linux/arm64 -t rg:latest .
+docker run -d --name rg --network host -v /data/rg:/data rg:latest
+```
+
+> 使用 host 网络是为了 go2rtc 的 RTSP 输出与 ONVIF 组播发现。
+> 管理面 8080 可映射到内网；1984/8554 只绑定 127.0.0.1。
+> 镜像内置 Node 22、Chromium 与 go2rtc，并默认开启 andmu-bridge（headless 模式），
+> 开箱即可导入和目设备；首次使用仍需在 Web 界面设置凭据主密码。
+
+## 导入导出详解
+
+**导出**：Web → 数据导入导出 → 设置归档密码 → 导出。得到 `.rgbak` 文件。
+文件格式：`magic + 明文头 + Argon2id 派生密钥加密的 JSON`。归档密码与主密码是两个独立的密码。
+
+**导入**：支持先「预览变更」再执行。Web 界面使用 `POST /api/backup/import`（带 `dry_run=true`）；也可用 `POST /api/backup/preview`，该接口会强制 dry-run，即使请求未带该参数。三种冲突策略：
+
+| 策略 | 行为 |
+|---|---|
+| `skip` | 跳过已存在的流（默认，最安全） |
+| `overwrite` | 覆盖已存在的流（保留 ID，凭据外键不断） |
+| `fail` | 遇到冲突即失败，事务回滚 |
+
+凭据在导入时会用**当前实例的主密钥重新加密**，因此可以跨机器恢复。
+
+**命令行测试**：
+```bash
+go test ./...                     # 全部测试
+go test ./internal/backup/ -v     # 导入导出专项
+go test ./internal/crypto/ -v     # 加密专项
+go test ./internal/alert/ -v      # 告警专项（含 consumers=0 场景）
+```
+
+## 接入和目 CMCC-V1（多设备）
+
+CMCC-V1 是 P2P 云设备，局域网不开放 RTSP/ONVIF。RG 通过 `andmu-bridge` 间接接入：
+
+1. 用 Edge/Chrome CDP 登录和目，调用设备列表接口发现**账号下全部在线摄像头**
+2. 每台设备打开独立播放器标签页，用 WebCodecs 编码 H.264 Annex-B
+3. 封装为 MPEG-TS/HLS，由 go2rtc 的 `hls://` source 读取并输出 RTSP/WebRTC
+
+启用方式（Windows 需安装 Node.js 22+ 与 Edge）：
+
+```bat
+set RG_ANDMU_BRIDGE_ENABLED=1
+set RG_ANDMU_BRIDGE_PORT=1985
+set RG_ANDMU_BRIDGE_SCRIPT=C:\path\to\rg\bridge\andmu-bridge\index.js
+rg.exe
+```
+
+然后在 Web 界面打开「和目接入」→ 输入账号密码 → 「发现并导入全部设备」。账号下的每一台在线摄像头会自动生成一条名为 `andmu_<mac小写>` 的流。
+
+也可直接调用 API：
+
+```bash
+curl -X POST http://localhost:8080/api/andmu/import \
+  -H 'X-RG-Token: <token>' -H 'Content-Type: application/json' \
+  -d '{"account":"手机号","password":"密码"}'
+```
+
+`GET /api/andmu/status` 可查看 bridge 与每路采集状态；`GET /api/andmu/devices` 可查看当前设备列表。详细配置见 `bridge/andmu-bridge/README.md`。
+
+> 注意：这套方案依赖浏览器解码，CPU 占用与摄像头路数正相关；`RG_ANDMU_BRIDGE_MAX_STREAMS` 默认限制 8 路。
+
+## 配置
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `RG_LISTEN` | `0.0.0.0:8080` | 管理面监听 |
+| `RG_DATA_DIR` | `%ProgramData%\rg` / `/var/lib/rg` | 数据目录 |
+| `RG_GO2RTC_API` | `http://127.0.0.1:1984` | go2rtc API |
+| `RG_GO2RTC_BIN` | 自动查找 | go2rtc 路径 |
+| `RG_CONFIG` | 空 | JSON 配置文件路径 |
+| `RG_ANDMU_BRIDGE_ENABLED` | `false` | 启用和目 bridge |
+| `RG_ANDMU_BRIDGE_PORT` | `1985` | bridge HTTP/HLS 端口 |
+| `RG_ANDMU_BRIDGE_NODE` | `node` | Node.js 可执行文件 |
+| `RG_ANDMU_BRIDGE_SCRIPT` | exe 同目录 `bridge/andmu-bridge/index.js` | bridge 脚本路径 |
+| `RG_ANDMU_BRIDGE_PROFILE` | 数据目录下 `edge-bridge-profile` | 浏览器 profile |
+| `RG_ANDMU_BRIDGE_EDGE_BIN` | 自动查找 | Edge/Chrome 路径 |
+| `RG_ANDMU_BRIDGE_MAX_STREAMS` | `8` | 最大并发采集路数 |
+
+## 项目结构
+
+```
+rg/
+  cmd/rg/main.go          入口
+  internal/
+    config/               JSON + env 覆盖
+    store/                SQLite + 迁移 + CRUD
+    crypto/               AES-GCM + Argon2id + 轮转
+    backup/               全量导入导出
+    go2rtc/               API 客户端 + 进程管理（Windows/Linux 分文件）
+    bridge/               andmu-bridge 子进程管理与配置生成
+    alert/                采样 + 规则 + 通知
+    api/                  HTTP handler + 鉴权 + 静态资源
+    model/                领域模型
+  bridge/andmu-bridge/    和目多路采集桥（Node 22，无第三方依赖）
+  web/                    内嵌前端（embed.FS）
+  deploy/Dockerfile
+  scripts/build-windows.bat
+```
+
+## 开发与测试
+
+```bash
+go test ./...                                  # Go 全量测试
+cd bridge/andmu-bridge && npm test             # bridge 单元测试（node --test）
+go build -o rg.exe ./cmd/rg                    # Windows 构建
+```
+
+CI（GitHub Actions）在每次推送时执行 `go vet`、`go test` 与 bridge 的 Node 测试。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
+

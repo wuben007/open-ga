@@ -1,0 +1,254 @@
+// Package bridge 管理 andmu-bridge 子进程的生命周期与配置。
+package bridge
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sync"
+	"time"
+
+	"rg/internal/config"
+	"rg/internal/crypto"
+	"rg/internal/store"
+)
+
+// StreamConfig 描述一路要采集的和目摄像头。
+type StreamConfig struct {
+	Name     string `json:"name"`
+	MAC      string `json:"mac"`
+	CamID    string `json:"cam_id,omitempty"`
+	Account  string `json:"account,omitempty"`
+	Password string `json:"password,omitempty"`
+}
+
+// Config 写入 andmu-bridge 的 JSON 配置。
+type Config struct {
+	Listen      string         `json:"listen"`
+	DebugPort   int            `json:"debug_port"`
+	UserDataDir string         `json:"user_data_dir"`
+	EdgeBin     string         `json:"edge_bin,omitempty"`
+	HlsDir      string         `json:"hls_dir"`
+	MaxStreams  int            `json:"max_streams"`
+	Account     string         `json:"account,omitempty"`
+	Password    string         `json:"password,omitempty"`
+	Streams     []StreamConfig `json:"streams"`
+}
+
+// Supervisor 启动/停止 Node 桥接进程。
+type Supervisor struct {
+	mu         sync.Mutex
+	nodeBin    string
+	scriptPath string
+	configPath string
+	apiURL     string
+	cmd        *exec.Cmd
+	stopping   bool
+	onLog      func(string)
+}
+
+func New(nodeBin, scriptPath, configPath string, port int, onLog func(string)) *Supervisor {
+	return &Supervisor{
+		nodeBin: nodeBin, scriptPath: scriptPath, configPath: configPath,
+		apiURL: fmt.Sprintf("http://127.0.0.1:%d", port), onLog: onLog,
+	}
+}
+
+func (s *Supervisor) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmd != nil && s.cmd.Process != nil {
+		return nil
+	}
+	if _, err := os.Stat(s.scriptPath); err != nil {
+		return fmt.Errorf("andmu-bridge 脚本不存在: %s", s.scriptPath)
+	}
+	cmd := exec.Command(s.nodeBin, s.scriptPath, "--config="+s.configPath)
+	cmd.Stdout = logWriter{s.onLog}
+	cmd.Stderr = logWriter{s.onLog}
+	setNoWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	s.cmd = cmd
+	s.stopping = false
+	go func() {
+		err := cmd.Wait()
+		s.mu.Lock()
+		stopping := s.stopping
+		s.cmd = nil
+		s.mu.Unlock()
+		if err != nil && !stopping {
+			s.logf("andmu-bridge 进程退出: %v", err)
+		}
+	}()
+	return nil
+}
+
+func (s *Supervisor) Stop() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopping = true
+	if s.cmd == nil || s.cmd.Process == nil {
+		return nil
+	}
+	err := terminateProcess(s.cmd)
+	s.cmd = nil
+	return err
+}
+
+func (s *Supervisor) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cmd != nil && s.cmd.Process != nil
+}
+
+// Health 查询 bridge 健康状态。
+func (s *Supervisor) Health() (map[string]any, error) {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(s.apiURL + "/health")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("解析 bridge 响应失败: %w", err)
+	}
+	return out, nil
+}
+
+// GetJSON 通用 GET 代理。
+func (s *Supervisor) GetJSON(path string) ([]byte, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(s.apiURL + path)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
+// PostJSON 通用 POST 代理。
+func (s *Supervisor) PostJSON(path string, body any) ([]byte, error) {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Post(s.apiURL+path, "application/json", bytesReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("bridge %s 返回 %d: %s", path, resp.StatusCode, string(out))
+	}
+	return out, nil
+}
+
+func bytesReader(b []byte) *bytes.Reader { return bytes.NewReader(b) }
+
+func (s *Supervisor) logf(format string, args ...any) {
+	if s.onLog != nil {
+		s.onLog(fmt.Sprintf(format, args...))
+	}
+}
+
+type logWriter struct{ fn func(string) }
+
+func (w logWriter) Write(p []byte) (int, error) {
+	if w.fn != nil {
+		w.fn(fmt.Sprintf("andmu-bridge: %s", string(p)))
+	}
+	return len(p), nil
+}
+
+var safeNameRE = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+
+// SafeKey 生成 HLS 目录安全名。
+func SafeKey(s string) string {
+	return safeNameRE.ReplaceAllString(s, "_")
+}
+
+// BuildConfig 从 RG 数据库构建 bridge 配置：一个账号下的所有 cmcc-v1 流都会被包含。
+func BuildConfig(cfg *config.Config, st *store.Store, km *crypto.Manager) (Config, error) {
+	out := Config{
+		Listen:      fmt.Sprintf("127.0.0.1:%d", cfg.AndmuBridgePort),
+		DebugPort:   9223,
+		UserDataDir: cfg.AndmuBridgeProfile,
+		EdgeBin:     cfg.AndmuBridgeEdgeBin,
+		HlsDir:      filepath.Join(cfg.DataDir, "hls"),
+		MaxStreams:  cfg.AndmuBridgeMaxStreams,
+	}
+	if out.UserDataDir == "" {
+		out.UserDataDir = DefaultProfile(cfg.DataDir)
+	}
+	if out.MaxStreams <= 0 {
+		out.MaxStreams = 8
+	}
+	streams, err := st.ListStreams()
+	if err != nil {
+		return out, err
+	}
+	creds, err := st.ListCredentials()
+	if err != nil {
+		return out, err
+	}
+	fields := map[int64]map[string]string{}
+	for _, c := range creds {
+		plain, err := km.Decrypt(c.EncryptedValue, c.IV, c.KeyVersion)
+		if err != nil {
+			continue
+		}
+		if fields[c.StreamID] == nil {
+			fields[c.StreamID] = map[string]string{}
+		}
+		fields[c.StreamID][c.FieldKey] = plain
+	}
+	for _, s := range streams {
+		if s.PluginType != "cmcc-v1" || !s.Enabled {
+			continue
+		}
+		f := fields[s.ID]
+		sc := StreamConfig{
+			Name: s.Name, MAC: f["mac"], CamID: f["cam_id"],
+			Account: f["account"], Password: f["password"],
+		}
+		if sc.MAC == "" {
+			sc.MAC = SafeKey(s.Name)
+		}
+		out.Streams = append(out.Streams, sc)
+		if out.Account == "" {
+			out.Account = sc.Account
+			out.Password = sc.Password
+		}
+	}
+	return out, nil
+}
+
+// WriteConfig 原子写入 bridge 配置。
+func WriteConfig(path string, cfg Config) error {
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// DefaultProfile 返回浏览器配置目录。
+func DefaultProfile(dataDir string) string {
+	return filepath.Join(dataDir, "edge-bridge-profile")
+}

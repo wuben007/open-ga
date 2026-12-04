@@ -1,0 +1,14 @@
+{
+  "name": "andmu-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Capture all cameras under one andmu account and expose them as HLS for go2rtc",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

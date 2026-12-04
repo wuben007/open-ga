@@ -1,0 +1,256 @@
+// Package go2rtc 封装 go2rtc REST API 与进程管理。
+package go2rtc
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Client 调用 go2rtc API。
+type Client struct {
+	BaseURL string
+	HTTP    *http.Client
+}
+
+func New(baseURL string) *Client {
+	return &Client{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		HTTP:    &http.Client{Timeout: 8 * time.Second},
+	}
+}
+
+// StreamsResponse 对应 GET /api/streams 的响应结构。
+type StreamsResponse map[string]StreamInfo
+
+type StreamInfo struct {
+	Producers []Producer `json:"producers"`
+	Consumers []Consumer `json:"consumers"`
+}
+
+type Producer struct {
+	ID        string `json:"id"`
+	State     string `json:"state"`
+	BytesRecv int64  `json:"bytes_recv"`
+	Codec     string `json:"codec"`
+	Error     string `json:"error"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type Consumer struct {
+	ID string `json:"id"`
+}
+
+// Streams 拉取全部流状态。
+func (c *Client) Streams() (StreamsResponse, error) {
+	resp, err := c.HTTP.Get(c.BaseURL + "/api/streams")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("go2rtc /api/streams 返回 %d: %s", resp.StatusCode, string(body))
+	}
+	var out StreamsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// AddStream 注册流（POST /api/streams/add?src=...&dst=...）。
+func (c *Client) AddStream(name, source string) error {
+	url := fmt.Sprintf("%s/api/streams/add?src=%s&dst=%s", c.BaseURL, urlQueryEscape(source), urlQueryEscape(name))
+	resp, err := c.HTTP.Post(url, "application/json", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("添加流失败 %d: %s", resp.StatusCode, string(body))
+	}
+	return nil
+}
+
+// DeleteStream 删除流。
+func (c *Client) DeleteStream(name string) error {
+	req, err := http.NewRequest(http.MethodDelete, c.BaseURL+"/api/streams/delete?src="+urlQueryEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("删除流失败 %d: %s", resp.StatusCode, string(body))
+	}
+	return nil
+}
+
+// Ping 检查 go2rtc 是否可达。
+func (c *Client) Ping() error {
+	_, err := c.Streams()
+	return err
+}
+
+func urlQueryEscape(s string) string {
+	// 使用标准库避免引入额外依赖
+	return newURLEncoder(s)
+}
+
+// Supervisor 管理 go2rtc 子进程的生命周期。
+type Supervisor struct {
+	mu         sync.Mutex
+	binPath    string
+	configPath string
+	cmd        *exec.Cmd
+	stopping   bool
+	onLog      func(string)
+}
+
+func NewSupervisor(binPath, configPath string, onLog func(string)) *Supervisor {
+	return &Supervisor{binPath: binPath, configPath: configPath, onLog: onLog}
+}
+
+// FindBinary 查找 go2rtc 二进制。优先显式配置，其次同目录、PATH。
+func FindBinary(explicit string) (string, error) {
+	if explicit != "" {
+		if _, err := os.Stat(explicit); err == nil {
+			return explicit, nil
+		}
+		return "", fmt.Errorf("配置的 go2rtc 二进制不存在: %s", explicit)
+	}
+	candidates := []string{
+		"go2rtc", "./go2rtc",
+		filepath.Join(".", "bin", "go2rtc"+exeSuffix()),
+		filepath.Join("/usr/local/bin", "go2rtc"),
+	}
+	if runtime.GOOS == "windows" {
+		candidates = append(candidates, filepath.Join(os.Getenv("ProgramData"), "rg", "go2rtc.exe"))
+	}
+	for _, c := range candidates {
+		if p, err := exec.LookPath(c); err == nil {
+			return p, nil
+		}
+	}
+	return "", errorsNew("未找到 go2rtc 二进制，请通过 RG_GO2RTC_BIN 指定路径")
+}
+
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+// Start 启动 go2rtc。若已在运行则返回 nil。
+func (s *Supervisor) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmd != nil && s.cmd.Process != nil {
+		return nil
+	}
+	bin, err := FindBinary(s.binPath)
+	if err != nil {
+		return err
+	}
+	args := []string{}
+	if s.configPath != "" {
+		if _, err := os.Stat(s.configPath); err == nil {
+			args = append(args, "-config", s.configPath)
+		}
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout = logWriter{s.onLog}
+	cmd.Stderr = logWriter{s.onLog}
+	setNoWindow(cmd) // 平台相关：Windows 避免弹窗
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	s.cmd = cmd
+	go func() {
+		err := cmd.Wait()
+		s.mu.Lock()
+		stopping := s.stopping
+		s.cmd = nil
+		s.mu.Unlock()
+		if err != nil && !stopping {
+			s.logf("go2rtc 进程退出: %v", err)
+		}
+	}()
+	return nil
+}
+
+// Stop 停止 go2rtc。
+func (s *Supervisor) Stop() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopping = true
+	if s.cmd == nil || s.cmd.Process == nil {
+		return nil
+	}
+	if err := terminateProcess(s.cmd); err != nil {
+		return err
+	}
+	s.cmd = nil
+	return nil
+}
+
+func (s *Supervisor) logf(format string, args ...any) {
+	if s.onLog != nil {
+		s.onLog(fmt.Sprintf(format, args...))
+	}
+}
+
+type logWriter struct{ fn func(string) }
+
+func (w logWriter) Write(p []byte) (int, error) {
+	if w.fn != nil {
+		w.fn(strings.TrimSpace(string(p)))
+	}
+	return len(p), nil
+}
+
+// WriteConfig 生成 go2rtc 配置。只绑定本机，启用 Basic 鉴权。
+func WriteConfig(path string, username, password string, rtspPort int) error {
+	cfg := map[string]any{
+		"api":     map[string]any{"listen": "127.0.0.1:1984"},
+		"rtsp":    map[string]any{"listen": fmt.Sprintf("127.0.0.1:%d", rtspPort), "username": username, "password": password},
+		"webrtc":  map[string]any{"listen": "127.0.0.1:8555"},
+		"streams": map[string]any{},
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o600)
+}
+
+// GenerateCredential 生成随机 RTSP 凭据。
+func GenerateCredential() (string, string, error) {
+	u, err := randomString(16)
+	if err != nil {
+		return "", "", err
+	}
+	p, err := randomString(24)
+	if err != nil {
+		return "", "", err
+	}
+	return u, p, nil
+}
+
+var _ = bytes.MinRead

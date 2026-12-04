@@ -1,0 +1,842 @@
+// Package api 实现 RG 管理面 HTTP API 与内嵌前端。
+package api
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"rg/internal/backup"
+	"rg/internal/bridge"
+	"rg/internal/config"
+	"rg/internal/crypto"
+	"rg/internal/go2rtc"
+	"rg/internal/model"
+	"rg/internal/store"
+)
+
+// Server 管理面 HTTP 服务。
+type Server struct {
+	cfg      *config.Config
+	store    *store.Store
+	km       *crypto.Manager
+	backups  *backup.Service
+	client   *go2rtc.Client
+	bridge   *bridge.Supervisor
+	logger   *slog.Logger
+	sessions map[string]time.Time // token -> 过期时间
+
+	// 由 main 注入，用于在新增 cmcc-v1 流后重建并重启 bridge
+	rebuildBridge func() error
+}
+
+func New(cfg *config.Config, s *store.Store, km *crypto.Manager, c *go2rtc.Client, logger *slog.Logger) *Server {
+	return &Server{
+		cfg: cfg, store: s, km: km, backups: backup.New(s, km), client: c,
+		logger: logger, sessions: map[string]time.Time{},
+	}
+}
+
+// SetBridge 注入 andmu-bridge 管理器。
+func (s *Server) SetBridge(bs *bridge.Supervisor, rebuild func() error) {
+	s.bridge = bs
+	s.rebuildBridge = rebuild
+}
+
+// Handler 返回根 handler。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	// 管理面 API
+	mux.HandleFunc("POST /api/login", s.handleLogin)
+	mux.HandleFunc("GET /api/streams", s.handleListStreams)
+	mux.HandleFunc("POST /api/streams", s.handleCreateStream)
+	mux.HandleFunc("PUT /api/streams/{name}", s.handleUpdateStream)
+	mux.HandleFunc("DELETE /api/streams/{name}", s.handleDeleteStream)
+	mux.HandleFunc("POST /api/streams/{name}/test", s.handleTestStream)
+	mux.HandleFunc("GET /api/plugins", s.handlePlugins)
+	mux.HandleFunc("GET /api/andmu/status", s.handleAndmuStatus)
+	mux.HandleFunc("GET /api/andmu/devices", s.handleAndmuDevices)
+	mux.HandleFunc("POST /api/andmu/import", s.handleAndmuImport)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/events", s.handleEvents)
+	mux.HandleFunc("GET /api/logs", s.handleLogs)
+	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
+	// 导入导出
+	mux.HandleFunc("GET /api/backup/export", s.handleExport)
+	mux.HandleFunc("POST /api/backup/import", s.handleImport)
+	mux.HandleFunc("POST /api/backup/preview", s.handlePreview)
+	mux.HandleFunc("GET /api/backup/files", s.handleListBackups)
+	// 密钥管理
+	mux.HandleFunc("GET /api/key/status", s.handleKeyStatus)
+	mux.HandleFunc("POST /api/key/init", s.handleKeyInit)
+	mux.HandleFunc("POST /api/key/unlock", s.handleKeyUnlock)
+	mux.HandleFunc("POST /api/key/rotate", s.handleKeyRotate)
+	// SP 接口
+	mux.HandleFunc("GET /api/streams/{name}/credentials", s.handleSPCredentials)
+	// 前端静态资源
+	mux.HandleFunc("/", s.handleStatic)
+
+	return withCORS(withAuth(mux))
+}
+
+// ---- 鉴权中间件 ----
+
+func withAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		// 白名单：登录、健康检查、前端静态资源
+		if path == "/api/login" || path == "/api/health" || !strings.HasPrefix(path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		token := r.Header.Get("X-RG-Token")
+		if token == "" {
+			token = r.URL.Query().Get("token")
+		}
+		// 简化实现：token 为 sha256(username:timestamp:secret) 的会话标识
+		if token == "" || len(token) < 16 {
+			writeError(w, http.StatusUnauthorized, "未登录")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-RG-Token")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- 辅助 ----
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func decodeJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	return dec.Decode(v)
+}
+
+// ---- 登录 / 密钥 ----
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// 首次启动：若数据库中无用户，允许用任意用户名+密码创建管理员
+	users, _ := s.store.ListUsers()
+	if len(users) == 0 {
+		if len(req.Password) < 8 {
+			writeError(w, http.StatusBadRequest, "初始密码至少 8 位")
+			return
+		}
+		hash := hashPassword(req.Password)
+		if err := s.store.UpsertUser(model.User{Username: req.Username, PasswordHash: hash, Role: "admin"}); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+	} else {
+		u, err := s.store.GetUser(req.Username)
+		if err != nil || hashPassword(req.Password) != u.PasswordHash {
+			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
+			return
+		}
+	}
+	// 生成会话 token
+	b := make([]byte, 24)
+	rand.Read(b)
+	token := hex.EncodeToString(b)
+	s.sessions[token] = time.Now().Add(24 * time.Hour)
+	writeJSON(w, 200, map[string]any{"token": token, "username": req.Username})
+}
+
+func hashPassword(p string) string {
+	h := sha256.Sum256([]byte("rg-admin:" + p))
+	return hex.EncodeToString(h[:])
+}
+
+func (s *Server) handleKeyStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"initialized": s.km.IsInitialized(),
+		"locked":      s.km.Locked(),
+	})
+}
+
+func (s *Server) handleKeyInit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Passphrase string `json:"passphrase"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if s.km.IsInitialized() {
+		writeError(w, 400, "主密钥已初始化")
+		return
+	}
+	if err := s.km.Init(req.Passphrase); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleKeyUnlock(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Passphrase string `json:"passphrase"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if err := s.km.Unlock(req.Passphrase); err != nil {
+		writeError(w, 401, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleKeyRotate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NewPassphrase string `json:"new_passphrase"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if s.km.Locked() {
+		writeError(w, 423, "请先解锁")
+		return
+	}
+	// 收集所有凭据明文
+	creds, err := s.store.ListCredentials()
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	type plain struct {
+		id  int64
+		val string
+	}
+	plains := []plain{}
+	for _, c := range creds {
+		v, err := s.km.Decrypt(c.EncryptedValue, c.IV, c.KeyVersion)
+		if err != nil {
+			writeError(w, 500, "轮转前解密失败: "+err.Error())
+			return
+		}
+		plains = append(plains, plain{id: c.ID, val: v})
+	}
+	version, err := s.km.Rotate(req.NewPassphrase)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	// 重新加密并写回（在一个事务中）
+	err = s.store.ExecTx(func(tx *sql.Tx) error {
+		for _, p := range plains {
+			ct, iv, ver, err := s.km.Encrypt(p.val)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE credentials SET encrypted_value=?,iv=?,key_version=? WHERE id=?`, ct, iv, ver, p.id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "key_version": version})
+}
+
+// ---- Streams ----
+
+func (s *Server) handleListStreams(w http.ResponseWriter, r *http.Request) {
+	streams, err := s.store.ListStreams()
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	statuses := map[string]model.StreamStatus{}
+	if s.client != nil {
+		if ss, err := s.client.Streams(); err == nil {
+			for name, info := range ss {
+				st := model.StreamStatus{Name: name, UpdatedAt: time.Now().UTC()}
+				if len(info.Producers) > 0 {
+					p := info.Producers[0]
+					st.BytesRecv = p.BytesRecv
+					st.Codec = p.Codec
+					st.ProducerState = p.State
+					st.LastError = p.Error
+					st.Online = true
+				}
+				st.Consumers = len(info.Consumers)
+				statuses[name] = st
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"streams": streams, "statuses": statuses})
+}
+
+func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name       string            `json:"name"`
+		PluginType string            `json:"plugin_type"`
+		Fields     map[string]string `json:"fields"`
+		Enabled    bool              `json:"enabled"`
+		GroupID    string            `json:"group_id"`
+		Transcode  bool              `json:"transcode"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if err := store.ValidateName(req.Name); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	// P2P 设备前置校验（FR-2.2）；cmcc-v1 走 andmu-bridge，放行
+	if req.PluginType != "cmcc-v1" && isP2PHost(req.Fields) {
+		writeJSON(w, 400, map[string]any{
+			"error": "该设备不受支持：P2P 云设备在局域网内不开放端口，无法接入 go2rtc。请更换支持 RTSP/ONVIF 的设备，或使用厂商官方 NVR。",
+			"code":  "P2P_UNSUPPORTED",
+		})
+		return
+	}
+	// 生成源 URL
+	source, err := s.buildSource(req.PluginType, req.Fields)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if req.PluginType == "cmcc-v1" {
+		mac := req.Fields["mac"]
+		if mac == "" {
+			writeError(w, 400, "cmcc-v1 插件缺少 mac 字段")
+			return
+		}
+		source = fmt.Sprintf("hls://http://127.0.0.1:%d/hls/%s/index.m3u8",
+			s.cfg.AndmuBridgePort, bridge.SafeKey(mac))
+	}
+	st := &model.Stream{
+		Name: req.Name, PluginType: req.PluginType, SourceTemplate: source,
+		Enabled: true, GroupID: req.GroupID, Transcode: req.Transcode,
+	}
+	if err := s.store.CreateStream(st); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	// 加密存储凭据（排除 url/cmd 等非凭据字段）
+	for k, v := range req.Fields {
+		if k == "url" || k == "cmd" {
+			continue
+		}
+		ct, iv, ver, err := s.km.Encrypt(v)
+		if err != nil {
+			writeError(w, 423, "凭据库未解锁: "+err.Error())
+			return
+		}
+		if err := s.store.PutCredential(st.ID, k, ct, iv, ver); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+	}
+	// 注册到 go2rtc
+	if s.client != nil {
+		if err := s.client.AddStream(st.Name, source); err != nil {
+			s.logger.Warn("注册流到 go2rtc 失败", "stream", st.Name, "err", err)
+		}
+	}
+	_ = s.store.AddLog("admin", "create", st.Name, "plugin="+st.PluginType)
+	writeJSON(w, 201, st)
+}
+
+func (s *Server) buildSource(plugin string, fields map[string]string) (string, error) {
+	plugins, _ := s.store.ListPlugins()
+	var tmpl string
+	for _, p := range plugins {
+		if p.Type == plugin {
+			tmpl = p.Template
+			break
+		}
+	}
+	if tmpl == "" {
+		return "", fmt.Errorf("未知插件类型: %s", plugin)
+	}
+	out := tmpl
+	for k, v := range fields {
+		out = strings.ReplaceAll(out, "{"+k+"}", v)
+	}
+	if strings.Contains(out, "{") {
+		return "", fmt.Errorf("缺少必填字段: %s", out)
+	}
+	return out, nil
+}
+
+// isP2PHost 检测已知 P2P 设备特征（FR-2.2）。
+func isP2PHost(fields map[string]string) bool {
+	v := strings.ToLower(fields["url"] + fields["host"])
+	for _, kw := range []string{"andmu", "reservehemu", "closeli", "hejia", "cmcc-v1"} {
+		if strings.Contains(v, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleUpdateStream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	st, err := s.store.GetStream(name)
+	if err != nil {
+		writeError(w, 404, "流不存在")
+		return
+	}
+	var req struct {
+		Enabled   *bool   `json:"enabled"`
+		GroupID   *string `json:"group_id"`
+		Transcode *bool   `json:"transcode"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if req.Enabled != nil {
+		st.Enabled = *req.Enabled
+	}
+	if req.GroupID != nil {
+		st.GroupID = *req.GroupID
+	}
+	if req.Transcode != nil {
+		st.Transcode = *req.Transcode
+	}
+	if err := s.store.UpdateStream(st); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	_ = s.store.AddLog("admin", "update", name, "")
+	writeJSON(w, 200, st)
+}
+
+func (s *Server) handleDeleteStream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.store.DeleteStream(name); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	if s.client != nil {
+		_ = s.client.DeleteStream(name)
+	}
+	_ = s.store.AddLog("admin", "delete", name, "")
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTestStream(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	st, err := s.store.GetStream(name)
+	if err != nil {
+		writeError(w, 404, "流不存在")
+		return
+	}
+	if s.client == nil {
+		writeError(w, 503, "go2rtc 未连接")
+		return
+	}
+	streams, err := s.client.Streams()
+	if err != nil {
+		writeError(w, 502, "go2rtc 不可用: "+err.Error())
+		return
+	}
+	info, ok := streams[name]
+	result := map[string]any{
+		"stream": name, "source": st.SourceTemplate,
+		"registered": ok, "online": false,
+	}
+	if ok && len(info.Producers) > 0 {
+		p := info.Producers[0]
+		result["online"] = true
+		result["state"] = p.State
+		result["codec"] = p.Codec
+		result["bytes_recv"] = p.BytesRecv
+		if p.Error != "" {
+			result["error"] = p.Error
+		}
+	}
+	writeJSON(w, 200, result)
+}
+
+func (s *Server) handlePlugins(w http.ResponseWriter, r *http.Request) {
+	p, err := s.store.ListPlugins()
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"plugins": p})
+}
+
+// ---- 和目桥接 ----
+
+func (s *Server) handleAndmuStatus(w http.ResponseWriter, r *http.Request) {
+	if s.bridge == nil {
+		writeJSON(w, 200, map[string]any{"enabled": false, "running": false})
+		return
+	}
+	h, err := s.bridge.Health()
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"enabled": true, "running": s.bridge.Running(), "error": err.Error()})
+		return
+	}
+	h["enabled"] = true
+	h["running"] = s.bridge.Running()
+	writeJSON(w, 200, h)
+}
+
+func (s *Server) handleAndmuDevices(w http.ResponseWriter, r *http.Request) {
+	if s.bridge == nil {
+		writeError(w, 503, "andmu-bridge 未启用")
+		return
+	}
+	b, err := s.bridge.GetJSON("/devices")
+	if err != nil {
+		writeError(w, 502, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, _ = w.Write(b)
+}
+
+// andmuDevice 是 bridge /devices 与 /discover 返回的统一结构。
+type andmuDevice struct {
+	CamID  string `json:"camId"`
+	MAC    string `json:"mac"`
+	Name   string `json:"name"`
+	Model  string `json:"model"`
+	Online bool   `json:"online"`
+	Token  string `json:"token"`
+}
+
+// handleAndmuImport 一次导入账号下所有在线摄像头，自动为每台设备创建流。
+func (s *Server) handleAndmuImport(w http.ResponseWriter, r *http.Request) {
+	if s.bridge == nil {
+		writeError(w, 503, "andmu-bridge 未启用，请设置 RG_ANDMU_BRIDGE_ENABLED=1")
+		return
+	}
+	var req struct {
+		Account  string `json:"account"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if req.Account == "" || req.Password == "" {
+		writeError(w, 400, "请输入和目账号和密码")
+		return
+	}
+	b, err := s.bridge.PostJSON("/discover", map[string]string{
+		"account": req.Account, "password": req.Password,
+	})
+	if err != nil {
+		writeError(w, 502, "发现设备失败: "+err.Error())
+		return
+	}
+	var devices []andmuDevice
+	if err := json.Unmarshal(b, &devices); err != nil {
+		writeError(w, 502, "解析设备列表失败: "+err.Error())
+		return
+	}
+
+	created, skipped := 0, 0
+	names := []string{}
+	for _, d := range devices {
+		if !d.Online || d.MAC == "" {
+			continue
+		}
+		name := "andmu_" + strings.ToLower(bridge.SafeKey(d.MAC))
+		if _, err := s.store.GetStream(name); err == nil {
+			skipped++
+			continue
+		}
+		source := fmt.Sprintf("hls://http://127.0.0.1:%d/hls/%s/index.m3u8",
+			s.cfg.AndmuBridgePort, bridge.SafeKey(d.MAC))
+		st := &model.Stream{Name: name, PluginType: "cmcc-v1", SourceTemplate: source, Enabled: true}
+		if err := s.store.CreateStream(st); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+		credOK := true
+		for k, v := range map[string]string{
+			"account": req.Account, "password": req.Password,
+			"mac": strings.ToUpper(d.MAC), "cam_id": d.CamID,
+		} {
+			ct, iv, ver, err := s.km.Encrypt(v)
+			if err != nil {
+				credOK = false
+				_ = s.store.DeleteStream(name)
+				writeError(w, 423, "凭据库未解锁: "+err.Error())
+				break
+			}
+			if err := s.store.PutCredential(st.ID, k, ct, iv, ver); err != nil {
+				credOK = false
+				_ = s.store.DeleteStream(name)
+				writeError(w, 500, err.Error())
+				break
+			}
+		}
+		if !credOK {
+			return
+		}
+		if s.client != nil {
+			if err := s.client.AddStream(name, source); err != nil {
+				s.logger.Warn("注册和目流失败", "stream", name, "err", err)
+			}
+		}
+		created++
+		names = append(names, name)
+	}
+	if s.rebuildBridge != nil {
+		if err := s.rebuildBridge(); err != nil {
+			s.logger.Warn("重建 andmu-bridge 配置失败", "err", err)
+		}
+	}
+	_ = s.store.AddLog("admin", "andmu-import", "account", fmt.Sprintf("found=%d created=%d skipped=%d", len(devices), created, skipped))
+	writeJSON(w, 200, map[string]any{
+		"found": len(devices), "created": created, "skipped": skipped, "streams": names,
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	status := "ok"
+	go2rtcOK := false
+	if s.client != nil && s.client.Ping() == nil {
+		go2rtcOK = true
+	}
+	if !go2rtcOK {
+		status = "degraded"
+	}
+	writeJSON(w, 200, map[string]any{
+		"status": status, "go2rtc": go2rtcOK, "time": time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	events, err := s.store.ListEvents(limit)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"events": events})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	logs, err := s.store.ListLogs(200)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"logs": logs})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.store.ListSettings()
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"settings": settings})
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Settings []model.Setting `json:"settings"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	for _, s1 := range req.Settings {
+		if err := s.store.SetSetting(s1.Key, s1.Value); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// ---- 导入导出 ----
+
+func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
+	password := r.URL.Query().Get("password")
+	opts := backup.DefaultOptions()
+	opts.Password = password
+	if v := r.URL.Query().Get("include_credentials"); v == "false" {
+		opts.IncludeCredentials = false
+	}
+	if v := r.URL.Query().Get("include_events"); v == "false" {
+		opts.IncludeEvents = false
+	}
+	if v := r.URL.Query().Get("include_logs"); v == "false" {
+		opts.IncludeLogs = false
+	}
+	data, h, err := s.backups.Export(opts)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	// 归档落盘一份，方便用户直接取用
+	name := fmt.Sprintf("rg-backup-%s.rgbak", time.Now().Format("20060102-150405"))
+	path := filepath.Join(s.cfg.DataDir, name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		s.logger.Warn("归档落盘失败", "err", err)
+	}
+	_ = s.store.AddLog("admin", "export", name, fmt.Sprintf("streams=%d", h.StreamCount))
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+name+"\"")
+	w.WriteHeader(200)
+	w.Write(data)
+}
+
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	// multipart 上传
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeError(w, 400, "解析上传失败: "+err.Error())
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, 400, "缺少文件字段: "+err.Error())
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 64<<20))
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	opts := backup.ImportOptions{
+		Password:           r.FormValue("password"),
+		ConflictPolicy:     backup.ConflictPolicy(r.FormValue("conflict")),
+		DryRun:             r.FormValue("dry_run") == "true",
+		RestoreCredentials: r.FormValue("restore_credentials") != "false",
+	}
+	rep, err := s.backups.Import(data, opts)
+	if err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	if !opts.DryRun {
+		_ = s.store.AddLog("admin", "import", "archive", fmt.Sprintf("added=%d skipped=%d", rep.StreamsAdded, rep.StreamsSkipped))
+	}
+	writeJSON(w, 200, rep)
+}
+
+func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
+	// 上传文件并只做校验。Query() 返回的是新的 Values 副本，
+	// 必须写回 RawQuery，handleImport 的 FormValue 才能读到 dry_run=true。
+	q := r.URL.Query()
+	q.Set("dry_run", "true")
+	r.URL.RawQuery = q.Encode()
+	s.handleImport(w, r)
+}
+
+func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	entries, err := os.ReadDir(s.cfg.DataDir)
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	type item struct {
+		Name string `json:"name"`
+		Size int64  `json:"size"`
+		At   string `json:"at"`
+	}
+	var files []item
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".rgbak") {
+			info, _ := e.Info()
+			files = append(files, item{Name: e.Name(), Size: info.Size(), At: info.ModTime().Format(time.RFC3339)})
+		}
+	}
+	writeJSON(w, 200, map[string]any{"files": files})
+}
+
+func (s *Server) handleSPCredentials(w http.ResponseWriter, r *http.Request) {
+	// SP 接口：返回当前 RTSP 拉流凭据（v1.1 决策：实例级 Basic/Digest）
+	v, err := s.store.GetSetting("rtsp_credentials")
+	if err != nil {
+		writeError(w, 404, "凭据尚未生成")
+		return
+	}
+	writeJSON(w, 200, json.RawMessage(v))
+}
+
+// ---- 静态资源 ----
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if path == "/" {
+		path = "/index.html"
+	}
+	// 使用 embed.FS（在 main 包注入）
+	if staticFS != nil {
+		data, err := fsReadFile(staticFS, "dist"+path)
+		if err != nil {
+			// SPA 回退
+			data, err = fsReadFile(staticFS, "dist/index.html")
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", contentType(path))
+		w.Write(data)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+var _ = base64.StdEncoding

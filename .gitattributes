@@ -1,0 +1,20 @@
+# 统一换行符，避免 Windows/Linux 交叉编辑产生整文件 diff
+* text=auto
+
+*.go    text eol=lf
+*.js    text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+Dockerfile text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+
+*.bat   text eol=crlf
+*.ps1   text eol=crlf
+
+*.exe   binary
+*.png   binary
+*.jpg   binary
+*.mp4   binary

@@ -1,0 +1,42 @@
+# 构建产物
+/rg
+/rg.exe
+/rg-*
+/dist/
+/bin/
+*.exe
+*.test
+*.out
+
+# 运行时数据（数据库、录像、加密归档、令牌）
+/data/
+/hls/
+*.db
+*.db-wal
+*.db-shm
+*.rgbak
+*.log
+
+# 浏览器与 bridge 运行时（含登录态，绝不能入库）
+.edge-bridge/
+edge-bridge-profile/
+.edge-debug/
+.chrome-*/
+bridge/andmu-bridge/hls/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# 本地配置与密钥
+.env
+.env.*
+rg.json
+*.pem
+*.key
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
