@@ -47,6 +47,37 @@ jobs:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ env.DOCKERHUB_TOKEN }}
 
+      - name: 确保 Docker Hub 仓库存在
+        if: ${{ steps.dockerhub.outcome == 'success' }}
+        env:
+          DH_USER: ${{ env.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ env.DOCKERHUB_TOKEN }}
+        run: |
+          NS="${DOCKERHUB_IMAGE%%/*}"
+          REPO="${DOCKERHUB_IMAGE#*/}"
+          JWT=$(curl -fsS -X POST https://hub.docker.com/v2/users/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"$DH_USER\",\"password\":\"$DH_TOKEN\"}" | jq -r '.token // empty')
+          if [ -z "$JWT" ]; then
+            echo "::warning::Docker Hub 登录失败，请检查 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN"
+            exit 1
+          fi
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$NS/$REPO/")
+          if [ "$CODE" = "200" ]; then
+            echo "仓库已存在: $NS/$REPO"
+          else
+            echo "创建仓库: $NS/$REPO"
+            RESP=$(curl -sS -X POST https://hub.docker.com/v2/repositories/ \
+              -H "Authorization: JWT $JWT" -H 'Content-Type: application/json' \
+              -d "{\"namespace\":\"$NS\",\"name\":\"$REPO\",\"is_private\":false}")
+            echo "$RESP" | head -c 500
+            echo
+            if ! echo "$RESP" | grep -q '"name"'; then
+              echo "::error::无法创建 Docker Hub 仓库 $NS/$REPO，请确认 Token 具备 Read & Write 权限"
+              exit 1
+            fi
+          fi
+
       - name: 生成 GHCR 标签
         id: meta-ghcr
         uses: docker/metadata-action@v6
