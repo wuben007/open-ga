@@ -11,28 +11,29 @@ permissions:
   packages: write
 
 env:
-  # Docker Hub 仓库，按需修改为「账号/仓库名」
-  DOCKERHUB_IMAGE: wuben007/open-ga
+  # 默认推送到 wuben007/open-ga；可在仓库 Variables 中设置 DOCKERHUB_IMAGE 覆盖
+  DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'wuben007/open-ga' }}
   GHCR_IMAGE: ghcr.io/${{ github.repository }}
   VERSION: ${{ (github.ref_type == 'tag' && github.ref_name) || format('dev-{0}', github.sha) }}
-  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-  DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
 jobs:
   docker:
     name: 构建并推送多架构镜像
     runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 设置 QEMU（arm64 构建）
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: 设置 Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: 登录 GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -41,14 +42,14 @@ jobs:
       - name: 登录 Docker Hub
         id: dockerhub
         if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ env.DOCKERHUB_TOKEN }}
 
       - name: 生成 GHCR 标签
         id: meta-ghcr
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
@@ -59,7 +60,7 @@ jobs:
 
       - name: 生成 Docker Hub 标签
         id: meta-hub
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.DOCKERHUB_IMAGE }}
           tags: |
@@ -69,7 +70,7 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch }}
 
       - name: 构建并推送 GHCR
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile
@@ -84,7 +85,7 @@ jobs:
 
       - name: 构建并推送 Docker Hub
         if: ${{ steps.dockerhub.outcome == 'success' }}
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile

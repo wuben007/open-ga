@@ -19,11 +19,15 @@ env:
 
 jobs:
   windows:
-    name: Windows 生产版
+    name: Windows 生产版 (${{ matrix.arch }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -32,7 +36,7 @@ jobs:
         env:
           CGO_ENABLED: "0"
           GOOS: windows
-          GOARCH: amd64
+          GOARCH: ${{ matrix.arch }}
         run: |
           mkdir -p dist
           go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rg.exe ./cmd/rg
@@ -40,7 +44,7 @@ jobs:
 
       - name: 打包（含 bridge 与一键启动脚本）
         run: |
-          NAME="rg-${VERSION}-windows-amd64"
+          NAME="rg-${VERSION}-windows-${{ matrix.arch }}"
           mkdir -p "dist/$NAME"
           cp dist/rg.exe "dist/$NAME/"
           cp README.md LICENSE "dist/$NAME/"
@@ -51,9 +55,9 @@ jobs:
           (cd dist && zip -qr "$NAME.zip" "$NAME" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
           rm -rf "dist/$NAME" dist/rg.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: windows-amd64
+          name: windows-${{ matrix.arch }}
           path: dist/*
 
   linux:
@@ -63,8 +67,8 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -90,7 +94,7 @@ jobs:
           (cd dist && tar -czf "$NAME.tar.gz" "$NAME" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
           rm -rf "dist/$NAME" dist/rg
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
           path: dist/*
@@ -101,7 +105,7 @@ jobs:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -111,7 +115,7 @@ jobs:
           cat *.sha256 | sort > checksums.txt
           rm -f *.sha256
           ls -lh
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true

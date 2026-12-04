@@ -155,7 +155,7 @@ go build -o rg.exe ./cmd/rg                    # Windows 构建
 | 工作流 | 触发 | 产物 |
 |---|---|---|
 | `ci.yml` | 每次 push / PR | `go vet`、`go test`、Windows+Linux 交叉编译检查、bridge 测试 |
-| `release.yml` | 推送 `v*` 标签（或手动触发） | Windows 生产版 `rg-<ver>-windows-amd64.zip`、Linux `amd64/arm64` tar.gz、`checksums.txt`，自动创建 GitHub Release |
+| `release.yml` | 推送 `v*` 标签（或手动触发） | Windows `amd64` / `arm64` 生产版 zip、Linux `amd64` / `arm64` tar.gz、`checksums.txt`，自动创建 GitHub Release |
 | `docker.yml` | push 到 `main`、推送 `v*` 标签 | `linux/amd64,linux/arm64` 多架构镜像，推送 GHCR 与 Docker Hub |
 
 **Docker Hub 首次配置**（一次性）：
