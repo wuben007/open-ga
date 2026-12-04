@@ -11,8 +11,6 @@ permissions:
   packages: write
 
 env:
-  # 默认推送到 wuben007/open-ga；可在仓库 Variables 中设置 DOCKERHUB_IMAGE 覆盖
-  DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'wuben007/open-ga' }}
   GHCR_IMAGE: ghcr.io/${{ github.repository }}
   VERSION: ${{ (github.ref_type == 'tag' && github.ref_name) || format('dev-{0}', github.sha) }}
 
@@ -21,6 +19,8 @@ jobs:
     name: 构建并推送多架构镜像
     runs-on: ubuntu-latest
     env:
+      # 默认使用 Docker Hub 用户名下的 open-ga 仓库；可用仓库变量 DOCKERHUB_IMAGE 覆盖
+      DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || format('{0}/open-ga', secrets.DOCKERHUB_USERNAME) }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
@@ -73,7 +73,7 @@ jobs:
             echo "$RESP" | head -c 500
             echo
             if ! echo "$RESP" | grep -q '"name"'; then
-              echo "::error::无法创建 Docker Hub 仓库 $NS/$REPO，请确认 Token 具备 Read & Write 权限"
+              echo "::error::无法创建 Docker Hub 仓库 $NS/$REPO：$(echo "$RESP" | head -c 200)"
               exit 1
             fi
           fi
