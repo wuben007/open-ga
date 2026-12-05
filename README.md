@@ -24,6 +24,16 @@
 2. 双击 `start-rg.bat`，自动打开 `http://localhost:8080`
 3. 首次登录：设置管理员账号 → 设置凭据主密码（**务必记住，丢失不可恢复**）
 
+#### 关于凭据主密码
+
+摄像头密码用主密码派生的密钥加密，主密码本身不落盘。
+
+- **首次使用**：进入后会看到「设置凭据主密码」，设一个至少 8 位的密码。
+- **重启之后**：凭据库会自动上锁，界面会弹出「解锁凭据库」，输入同一个密码即可，设备不用重新导入。
+- **Windows**：主密钥会额外用 DPAPI 包装后存在数据目录，重启后**自动解锁**，不用每次输密码；把数据目录拷到别的机器上依然解不开。
+- **Linux / Docker**：不落盘包装密钥。需要重启后自动解锁就设置 `RG_MASTER_PASSPHRASE`，否则每次启动在 Web 界面解锁一次。
+- **忘记主密码**：凭据无法恢复。若还没导入过设备（`credentials` 表为空），删掉数据目录下的 `key.meta` 与 `key.meta.wrap` 重启，即可重新设置。
+
 包内已含 `rg.exe`（go2rtc 已编译进去）、`runtime/node.exe`（Node 运行时）、
 `bridge/andmu-bridge`、启动脚本与许可文件。**不需要另外安装 Node.js，也不需要配置环境变量。**
 
@@ -135,6 +145,7 @@ curl -X POST http://localhost:8080/api/andmu/import \
 | ~~`RG_GO2RTC_API`~~ | 已废弃 | go2rtc 已内嵌，进程内直连（保留仅为兼容旧配置） |
 | ~~`RG_GO2RTC_BIN`~~ | 已废弃 | go2rtc 已编译进 exe，无需外部二进制 |
 | `RG_CONFIG` | 空 | JSON 配置文件路径 |
+| `RG_MASTER_PASSPHRASE` | 空 | 启动时用该主密码解锁凭据库（Linux/Docker 自动解锁用） |
 | `RG_RTSP_PORT` | `8554` | RTSP 输出端口 |
 | `RG_RTSP_BIND` | `127.0.0.1` | RTSP/WebRTC 监听地址；需供外部平台拉流时设为 `0.0.0.0` |
 | `RG_ANDMU_BRIDGE_ENABLED` | `false` | 启用和目 bridge |

@@ -45,15 +45,45 @@ async function enterMain() {
   $('main').style.display = 'block';
   try {
     const ks = await api('/api/key/status');
-    if (!ks.initialized) {
-      $('key-section').style.display = 'block';
-      $('gate').style.display = 'flex';
-      $('gate-sub').textContent = '请先设置凭据主密钥';
-    }
+    // 三种状态：未设置过主密码 / 已设置但本次启动处于锁定 / 已解锁
+    if (!ks.initialized) showKeySection('init');
+    else if (ks.locked) showKeySection('unlock');
+    else $('key-section').style.display = 'none';
   } catch(e) { logoutOnAuthError(e); }
   await loadHealth();
   await loadPlugins();
   await loadStreams();
+}
+
+// showKeySection 在登录卡片里展开主密码区域，并切换「设置」与「解锁」两种形态。
+function showKeySection(mode) {
+  const isInit = mode === 'init';
+  $('key-section').style.display = 'block';
+  $('btn-key-init').style.display = isInit ? '' : 'none';
+  $('btn-key-unlock').style.display = isInit ? 'none' : '';
+  $('key-title').textContent = isInit ? '设置凭据主密码' : '解锁凭据库';
+  $('key-tip').textContent = isInit
+    ? '首次使用需要设置主密码（至少 8 位），用于加密摄像头密码。密码不落盘，丢失后凭据不可恢复。'
+    : '服务重启后凭据库会自动上锁，输入之前设置的主密码即可解锁，设备不需要重新导入。';
+  const inp = $('key-pass');
+  inp.value = '';
+  inp.placeholder = isInit ? '设置主密码（至少 8 位）' : '输入主密码';
+  $('gate-error').textContent = '';
+  $('gate').style.display = 'flex';
+  $('gate-sub').textContent = isInit ? '请先设置凭据主密码' : '凭据库已锁定，请输入主密码解锁';
+  setTimeout(() => inp.focus(), 50);
+}
+
+// keyReady 主密码就绪后收起登录层并刷新数据。
+function keyReady() {
+  $('key-section').style.display = 'none';
+  $('gate').style.display = 'none';
+  $('main').style.display = 'block';
+  $('gate-sub').textContent = '首次使用请设置管理员账号';
+  $('gate-error').textContent = '';
+  loadHealth(); loadPlugins(); loadStreams();
+  const andmuTab = $('tab-andmu');
+  if (andmuTab && andmuTab.classList.contains('active')) loadAndmuStatus();
 }
 
 function logoutOnAuthError(e) {
@@ -71,20 +101,18 @@ async function loadHealth() {
 
 async function keyInit() {
   const p = $('key-pass').value;
+  if (p.length < 8) return showError($('gate-error'), '主密码至少 8 位');
   try {
     await api('/api/key/init', {method:'POST', json:{passphrase:p}});
-    $('key-section').style.display = 'none';
-    $('gate').style.display = 'none';
-    $('main').style.display = 'block';
+    keyReady();
   } catch(e) { showError($('gate-error'), e.message); }
 }
 async function keyUnlock() {
   const p = $('key-pass').value;
+  if (!p) return showError($('gate-error'), '请输入主密码');
   try {
     await api('/api/key/unlock', {method:'POST', json:{passphrase:p}});
-    $('key-section').style.display = 'none';
-    $('gate').style.display = 'none';
-    $('main').style.display = 'block';
+    keyReady();
   } catch(e) { showError($('gate-error'), e.message); }
 }
 

@@ -26,11 +26,11 @@
       <button class="btn primary" onclick="login()">登录 / 初始化</button>
       <div id="key-section" class="key-section" style="display:none">
         <hr>
-        <h3>凭据主密钥</h3>
-        <p class="muted small">用于加密摄像头密码。主密码不落盘，丢失后凭据不可恢复。</p>
+        <h3 id="key-title">凭据主密钥</h3>
+        <p class="muted small" id="key-tip">用于加密摄像头密码。主密码不落盘，丢失后凭据不可恢复。</p>
         <label>主密码<input id="key-pass" type="password" placeholder="至少 8 位"></label>
-        <button class="btn" onclick="keyInit()">设置主密钥</button>
-        <button class="btn ghost" onclick="keyUnlock()">解锁</button>
+        <button class="btn" id="btn-key-init" onclick="keyInit()">设置主密钥</button>
+        <button class="btn" id="btn-key-unlock" onclick="keyUnlock()" style="display:none">解锁</button>
       </div>
     </div>
   </div>

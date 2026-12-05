@@ -18,6 +18,9 @@ services:
       RG_RTSP_BIND: 0.0.0.0
       RG_RTSP_PORT: "8554"
       RG_ANDMU_BRIDGE_ENABLED: "1"
+      # 凭据库重启后会自动上锁。容器里没有 DPAPI，想免手输密码就设置这里（至少 8 位）；
+      # 不设置则每次启动需在 Web 界面解锁一次。
+      # RG_MASTER_PASSPHRASE: "改成你自己的主密码"
     volumes:
       - ./data:/data
     shm_size: "1gb"

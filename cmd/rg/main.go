@@ -71,6 +71,21 @@ func main() {
 
 	// 凭据管理器
 	km := crypto.New(cfg.DataDir)
+	// 重启后凭据库会处于锁定状态：优先用环境变量，其次用本机包装密钥自动解锁。
+	if km.Locked() && km.IsInitialized() {
+		switch {
+		case os.Getenv("RG_MASTER_PASSPHRASE") != "":
+			if err := km.Unlock(os.Getenv("RG_MASTER_PASSPHRASE")); err != nil {
+				logger.Warn("RG_MASTER_PASSPHRASE 解锁失败", "err", err)
+			} else {
+				logger.Info("凭据库已通过 RG_MASTER_PASSPHRASE 解锁")
+			}
+		case km.AutoUnlock():
+			logger.Info("凭据库已自动解锁")
+		default:
+			logger.Warn("凭据库已锁定，请在 Web 界面输入主密码解锁")
+		}
+	}
 
 	// go2rtc 配置与进程
 	g2cCfgPath := filepath.Join(cfg.DataDir, "go2rtc.yaml")

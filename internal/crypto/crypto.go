@@ -32,7 +32,10 @@ const (
 )
 
 // ErrLocked 表示主密钥尚未设置或无法解锁。
-var ErrLocked = errors.New("凭据库未解锁：请先设置主密码")
+var ErrLocked = errors.New("凭据库已锁定：请输入主密码解锁")
+
+// ErrNotInitialized 表示从未设置过主密码。
+var ErrNotInitialized = errors.New("尚未设置主密码：请先设置凭据主密码")
 
 // Manager 管理主密钥与凭据加解密。
 type Manager struct {
@@ -60,6 +63,58 @@ func (m *Manager) IsInitialized() bool {
 	return err == nil && len(b) > 0
 }
 
+// wrapPath 是本机自动解锁用的包装密钥文件（Windows 下由 DPAPI 保护）。
+func (m *Manager) wrapPath() string { return m.metaPath + ".wrap" }
+
+// saveWrap 保存自动解锁用的包装密钥。失败不影响主流程，只是下次启动需要手动输入密码。
+func (m *Manager) saveWrap(key []byte) {
+	w, err := wrapKey(key)
+	if err != nil || len(w) == 0 {
+		return
+	}
+	_ = os.WriteFile(m.wrapPath(), w, 0o600)
+}
+
+// verifyKey 用 meta 里的校验值确认密钥与当前主密码匹配。
+func (m *Manager) verifyKey(key []byte) bool {
+	b, err := os.ReadFile(m.metaPath)
+	if err != nil {
+		return false
+	}
+	var mt meta
+	if err := json.Unmarshal(b, &mt); err != nil {
+		return false
+	}
+	verify := sha256.Sum256(append([]byte("rg-verify"), key...))
+	return hex.EncodeToString(verify[:]) == mt.VerifyHash
+}
+
+// AutoUnlock 用本机保存的包装密钥自动解锁，避免每次重启都要重新输入主密码。
+// 返回 true 表示已解锁。仅 Windows（DPAPI）支持，其它平台返回 false。
+func (m *Manager) AutoUnlock() bool {
+	if m.Locked() == false {
+		return true
+	}
+	if !m.IsInitialized() {
+		return false
+	}
+	b, err := os.ReadFile(m.wrapPath())
+	if err != nil || len(b) == 0 {
+		return false
+	}
+	key, err := unwrapKey(b)
+	if err != nil || len(key) != KeySize {
+		return false
+	}
+	if !m.verifyKey(key) {
+		// 包装文件与 meta 不匹配（例如换了机器或改过主密码），丢弃后回退到手动解锁
+		_ = os.Remove(m.wrapPath())
+		return false
+	}
+	_ = m.UnlockWithKey(key, 0)
+	return true
+}
+
 // Init 用主密码初始化密钥（首次启动）。主密码不写入磁盘。
 func (m *Manager) Init(passphrase string) error {
 	if len(passphrase) < 8 {
@@ -83,6 +138,7 @@ func (m *Manager) Init(passphrase string) error {
 	m.mu.Lock()
 	m.masterKey = key
 	m.mu.Unlock()
+	m.saveWrap(key)
 	return nil
 }
 
@@ -109,6 +165,7 @@ func (m *Manager) Unlock(passphrase string) error {
 	m.masterKey = key
 	m.keyVersion = mt.KeyVersion
 	m.mu.Unlock()
+	m.saveWrap(key)
 	return nil
 }
 
@@ -215,6 +272,7 @@ func (m *Manager) Rotate(newPassphrase string) (newVersion int, err error) {
 	m.masterKey = key
 	m.keyVersion = mt.KeyVersion
 	m.mu.Unlock()
+	m.saveWrap(key)
 	return mt.KeyVersion, nil
 }
 

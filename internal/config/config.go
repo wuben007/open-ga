@@ -17,7 +17,7 @@ type Config struct {
 	Go2rtcAPI    string `json:"go2rtc_api"` // go2rtc API 地址
 	Go2rtcBin    string `json:"go2rtc_bin"` // go2rtc 二进制路径，空则自动查找
 	RTSPPort     int    `json:"rtsp_port"`
-	RTSPBind     string `json:"rtsp_bind"` // go2rtc RTSP/WebRTC 监听地址，默认仅本机
+	RTSPBind     string `json:"rtsp_bind"`    // go2rtc RTSP/WebRTC 监听地址，默认仅本机
 	AlwaysOn     bool   `json:"always_on"`    // 常驻拉流，默认 true
 	SampleEvery  int    `json:"sample_every"` // 采样间隔秒
 	LogLevel     string `json:"log_level"`

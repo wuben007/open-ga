@@ -373,7 +373,7 @@ func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
 		}
 		ct, iv, ver, err := s.km.Encrypt(v)
 		if err != nil {
-			writeError(w, 423, "凭据库未解锁: "+err.Error())
+			writeError(w, 423, err.Error())
 			return
 		}
 		if err := s.store.PutCredential(st.ID, k, ct, iv, ver); err != nil {
@@ -601,6 +601,11 @@ func (s *Server) ensureBridge() error {
 
 // handleAndmuImport 一次导入账号下所有在线摄像头，自动为每台设备创建流。
 func (s *Server) handleAndmuImport(w http.ResponseWriter, r *http.Request) {
+	// 锁定状态下导入必然在写凭据时失败，先给出明确提示，别让用户白等一次设备发现
+	if s.km.Locked() {
+		writeError(w, 423, lockMessage(s.km))
+		return
+	}
 	if err := s.ensureBridge(); err != nil {
 		writeError(w, 503, err.Error())
 		return
@@ -657,7 +662,7 @@ func (s *Server) handleAndmuImport(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				credOK = false
 				_ = s.store.DeleteStream(name)
-				writeError(w, 423, "凭据库未解锁: "+err.Error())
+				writeError(w, 423, err.Error())
 				break
 			}
 			if err := s.store.PutCredential(st.ID, k, ct, iv, ver); err != nil {
@@ -881,6 +886,8 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.Header().Set("Content-Type", contentType(path))
+		// 前端随 exe 内嵌发布，必须每次校验，否则升级后浏览器会继续跑旧界面
+		w.Header().Set("Cache-Control", "no-store, must-revalidate")
 		w.Write(data)
 		return
 	}
@@ -888,3 +895,11 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 }
 
 var _ = base64.StdEncoding
+
+// lockMessage 根据凭据库状态给出可操作的提示。
+func lockMessage(km *crypto.Manager) string {
+	if !km.IsInitialized() {
+		return crypto.ErrNotInitialized.Error()
+	}
+	return crypto.ErrLocked.Error()
+}

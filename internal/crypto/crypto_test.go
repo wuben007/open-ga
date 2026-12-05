@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -112,4 +113,69 @@ func TestExportKey(t *testing.T) {
 		t.Fatalf("ExportKey 返回了内部引用: %q, %v", plain, err)
 	}
 	_ = base64.StdEncoding
+}
+
+// 重启后凭据库应能靠本机包装密钥自动解锁（Windows DPAPI）。
+func TestAutoUnlockAfterRestart(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("自动解锁依赖 Windows DPAPI")
+	}
+	dir := t.TempDir()
+	m := New(dir)
+	if err := m.Init("master-password-123"); err != nil {
+		t.Fatal(err)
+	}
+	ct, iv, ver, err := m.Encrypt("camera-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟进程重启
+	m2 := New(dir)
+	if !m2.Locked() {
+		t.Fatal("新实例应为锁定状态")
+	}
+	if !m2.AutoUnlock() {
+		t.Fatal("应能用包装密钥自动解锁")
+	}
+	if m2.Locked() {
+		t.Fatal("自动解锁后仍处于锁定状态")
+	}
+	plain, err := m2.Decrypt(ct, iv, ver)
+	if err != nil || plain != "camera-secret" {
+		t.Fatalf("自动解锁后解密失败: %q, %v", plain, err)
+	}
+}
+
+// 包装文件与 meta 不匹配时（换机器/改过主密码）应回退到手动解锁，而不是报错崩溃。
+func TestAutoUnlockRejectsStaleWrap(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("自动解锁依赖 Windows DPAPI")
+	}
+	dir := t.TempDir()
+	if err := New(dir).Init("first-password"); err != nil {
+		t.Fatal(err)
+	}
+	// 用另一个目录的 meta 覆盖，模拟从别的机器恢复了 key.meta（包装文件与本机不匹配）
+	other := t.TempDir()
+	if err := New(other).Init("second-password"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(other, "key.meta"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "key.meta"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := New(dir)
+	if m.AutoUnlock() {
+		t.Fatal("过期包装文件不应解锁成功")
+	}
+	if !m.Locked() {
+		t.Fatal("应保持锁定，等待手动输入主密码")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "key.meta.wrap")); err == nil {
+		t.Fatal("不匹配的包装文件应被删除")
+	}
 }
