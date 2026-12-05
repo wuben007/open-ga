@@ -9,6 +9,8 @@ on:
 env:
   GO_VERSION: "1.25"
   NODE_VERSION: "22"
+  # go2rtc 内含 device C 源码；本项目为纯 Go 构建（无 CGO），CI 必须保持一致
+  CGO_ENABLED: "0"
 
 jobs:
   go:

@@ -6,9 +6,9 @@ ARG TARGETARCH=amd64
 ARG VERSION=dev
 
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
+# go.mod 通过 replace 引用 third_party/go2rtc，必须先复制源码再下载依赖。
 COPY . .
+RUN go mod download
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/rg ./cmd/rg
 
