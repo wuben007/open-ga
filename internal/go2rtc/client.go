@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -292,12 +294,17 @@ func (w logWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// WriteConfig 生成 go2rtc 配置。只绑定本机，启用 Basic 鉴权。
-func WriteConfig(path string, username, password string, rtspPort int) error {
+// WriteConfig 生成 go2rtc 配置。API 只绑定本机，RTSP/WebRTC 绑定 bind 指定的地址，
+// 并启用 Basic 鉴权。bind 为空时回落到 127.0.0.1；容器内需要对外供流时传 0.0.0.0。
+func WriteConfig(path string, username, password string, rtspPort int, bind string) error {
+	bind = strings.TrimSpace(bind)
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
 	cfg := map[string]any{
 		"api":     map[string]any{"listen": "127.0.0.1:1984"},
-		"rtsp":    map[string]any{"listen": fmt.Sprintf("127.0.0.1:%d", rtspPort), "username": username, "password": password},
-		"webrtc":  map[string]any{"listen": "127.0.0.1:8555"},
+		"rtsp":    map[string]any{"listen": net.JoinHostPort(bind, strconv.Itoa(rtspPort)), "username": username, "password": password},
+		"webrtc":  map[string]any{"listen": net.JoinHostPort(bind, "8555")},
 		"streams": map[string]any{},
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")

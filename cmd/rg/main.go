@@ -69,7 +69,7 @@ func main() {
 		logger.Error("生成 RTSP 凭据失败", "err", err)
 		os.Exit(1)
 	}
-	if err := go2rtc.WriteConfig(g2cCfgPath, user, pass, cfg.RTSPPort); err != nil {
+	if err := go2rtc.WriteConfig(g2cCfgPath, user, pass, cfg.RTSPPort, cfg.RTSPBind); err != nil {
 		logger.Error("写入 go2rtc 配置失败", "err", err)
 		os.Exit(1)
 	}

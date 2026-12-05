@@ -17,6 +17,7 @@ type Config struct {
 	Go2rtcAPI    string `json:"go2rtc_api"` // go2rtc API 地址
 	Go2rtcBin    string `json:"go2rtc_bin"` // go2rtc 二进制路径，空则自动查找
 	RTSPPort     int    `json:"rtsp_port"`
+	RTSPBind     string `json:"rtsp_bind"` // go2rtc RTSP/WebRTC 监听地址，默认仅本机
 	AlwaysOn     bool   `json:"always_on"`    // 常驻拉流，默认 true
 	SampleEvery  int    `json:"sample_every"` // 采样间隔秒
 	LogLevel     string `json:"log_level"`
@@ -44,6 +45,7 @@ func Default() *Config {
 		Go2rtcAPI:   "http://127.0.0.1:1984",
 		Go2rtcBin:   "",
 		RTSPPort:    8554,
+		RTSPBind:    "127.0.0.1",
 		AlwaysOn:    true,
 		SampleEvery: 30,
 		LogLevel:    "info",
@@ -77,6 +79,7 @@ func Load(path string) (*Config, error) {
 		"RG_GO2RTC_API":            &c.Go2rtcAPI,
 		"RG_GO2RTC_BIN":            &c.Go2rtcBin,
 		"RG_LOG_LEVEL":             &c.LogLevel,
+		"RG_RTSP_BIND":             &c.RTSPBind,
 		"RG_ANDMU_BRIDGE_NODE":     &c.AndmuBridgeNode,
 		"RG_ANDMU_BRIDGE_SCRIPT":   &c.AndmuBridgeScript,
 		"RG_ANDMU_BRIDGE_PROFILE":  &c.AndmuBridgeProfile,
@@ -89,6 +92,11 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("RG_ANDMU_BRIDGE_ENABLED"); v != "" {
 		c.AndmuBridgeEnabled = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("RG_RTSP_PORT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.RTSPPort = n
+		}
 	}
 	if v := os.Getenv("RG_ANDMU_BRIDGE_PORT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {

@@ -29,23 +29,28 @@
 
 ### Linux（Docker）
 
+一条命令启动（镜像已由 CI 推送到 Docker Hub 与 GHCR）：
+
 ```bash
+cd deploy && docker compose up -d
+```
+
+也可以手工运行或本地构建：
+
+```bash
+# 直接拉取已发布镜像（amd64 / arm64 多架构）
+docker run -d --name rg --restart unless-stopped --network host \
+  -v /data/rg:/data <dockerhub账号>/open-ga:latest
+
+# 本地构建
 cd deploy
 docker buildx build --platform linux/amd64,linux/arm64 -t rg:latest .
 docker run -d --name rg --network host -v /data/rg:/data rg:latest
 ```
 
-或直接拉取已发布的镜像（amd64 / arm64）：
-
-```bash
-# <dockerhub账号> 即 Secrets 中的 DOCKERHUB_USERNAME
-docker pull <dockerhub账号>/open-ga:latest
-docker run -d --name rg --restart unless-stopped \
-  --network host -v /data/rg:/data <dockerhub账号>/open-ga:latest
-```
-
 > 使用 host 网络是为了 go2rtc 的 RTSP 输出与 ONVIF 组播发现。
-> 管理面 8080 可映射到内网；1984/8554 只绑定 127.0.0.1。
+> 镜像内 `RG_RTSP_BIND=0.0.0.0`：RTSP 8554/tcp、WebRTC 8555/udp 对局域网开放（带随机 Basic 鉴权），
+> 流媒体平台可直接按 `rtsp://<宿主机IP>:8554/<流名>` 拉流；go2rtc 的 1984 API 仍只绑 127.0.0.1。
 > 镜像内置 Node 22、Chromium 与 go2rtc（已编译进 rg），并默认开启 andmu-bridge（headless 模式），
 > 开箱即可导入和目设备；首次使用仍需在 Web 界面设置凭据主密码。
 
@@ -112,6 +117,8 @@ curl -X POST http://localhost:8080/api/andmu/import \
 | ~~`RG_GO2RTC_API`~~ | 已废弃 | go2rtc 已内嵌，进程内直连（保留仅为兼容旧配置） |
 | ~~`RG_GO2RTC_BIN`~~ | 已废弃 | go2rtc 已编译进 exe，无需外部二进制 |
 | `RG_CONFIG` | 空 | JSON 配置文件路径 |
+| `RG_RTSP_PORT` | `8554` | RTSP 输出端口 |
+| `RG_RTSP_BIND` | `127.0.0.1` | RTSP/WebRTC 监听地址；需供外部平台拉流时设为 `0.0.0.0` |
 | `RG_ANDMU_BRIDGE_ENABLED` | `false` | 启用和目 bridge |
 | `RG_ANDMU_BRIDGE_PORT` | `1985` | bridge HTTP/HLS 端口 |
 | `RG_ANDMU_BRIDGE_NODE` | `node` | Node.js 可执行文件 |

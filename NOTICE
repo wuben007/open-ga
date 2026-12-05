@@ -3,9 +3,33 @@ RG 取流网关包含以下第三方源码：
 go2rtc v1.9.12
   Source: https://github.com/AlexxIT/go2rtc
   Copyright (c) 2022 Alexey Khit
-  License: MIT (full text in third_party/go2rtc/LICENSE)
+  License: MIT（全文见下，源码见 third_party/go2rtc/）
 
 go2rtc 源码以本地 Go module 形式存放于 third_party/go2rtc/，
 在构建时被静态编译进 rg 可执行文件，运行时无需外部依赖。
 原始源码未作功能性修改；rgbridge/ 目录为 RG 增加的桥接层，
 用于在 RG 进程内初始化 go2rtc 各模块并暴露流管理 API。
+
+--- go2rtc MIT License 全文 ---
+
+MIT License
+
+Copyright (c) 2022 Alexey Khit
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,0 +1,23 @@
+# RG 取流网关 —— 一条命令启动（Linux）
+#
+#   cd deploy && docker compose up -d
+#
+# 镜像默认取 Docker Hub 上 CI 推送的最新版本，可用环境变量覆盖：
+#   RG_IMAGE=ghcr.io/wuben007/open-ga:v0.2.1 docker compose up -d
+services:
+  rg:
+    image: ${RG_IMAGE:-wuben007/open-ga:latest}
+    container_name: rg
+    restart: unless-stopped
+    # host 网络：go2rtc 的 RTSP/WebRTC 与 ONVIF 组播发现都需要真实网卡
+    network_mode: host
+    environment:
+      TZ: Asia/Shanghai
+      RG_DATA_DIR: /data
+      RG_LISTEN: 0.0.0.0:8080
+      RG_RTSP_BIND: 0.0.0.0
+      RG_RTSP_PORT: "8554"
+      RG_ANDMU_BRIDGE_ENABLED: "1"
+    volumes:
+      - ./data:/data
+    shm_size: "1gb"

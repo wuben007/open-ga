@@ -30,17 +30,21 @@ RUN apk add --no-cache ca-certificates tzdata chromium nss freetype harfbuzz \
 # go2rtc 已随 RG 源码编译进单一可执行文件，无需单独安装 go2rtc 二进制。
 COPY --from=build /out/rg /usr/local/bin/rg
 COPY bridge/andmu-bridge /opt/rg/andmu-bridge
+COPY LICENSE NOTICE /opt/rg/
 RUN mkdir -p /data && chmod 700 /data
 
 ENV RG_LISTEN=0.0.0.0:8080
 ENV RG_DATA_DIR=/data
+# RTSP/WebRTC 对外供流；go2rtc API(1984) 仍只绑 127.0.0.1，仅在容器内可见。
+ENV RG_RTSP_BIND=0.0.0.0
+ENV RG_RTSP_PORT=8554
 ENV RG_ANDMU_BRIDGE_ENABLED=1
 ENV RG_ANDMU_BRIDGE_NODE=node
 ENV RG_ANDMU_BRIDGE_SCRIPT=/opt/rg/andmu-bridge/index.js
 ENV RG_ANDMU_BRIDGE_EDGE_BIN=/usr/bin/chromium
 ENV ANDMU_BRIDGE_HEADLESS=1
 
-EXPOSE 8080
-# 1984/8554 仅绑定 127.0.0.1，无需暴露；如需 SP 拉流请用 host 网络
+EXPOSE 8080/tcp 8554/tcp 8555/udp
+# 1984 只在容器内监听，无需暴露。
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/rg"]
