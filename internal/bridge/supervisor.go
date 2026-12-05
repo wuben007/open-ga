@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -48,6 +49,7 @@ type Supervisor struct {
 	scriptPath string
 	configPath string
 	apiURL     string
+	port       int
 	cmd        *exec.Cmd
 	stopping   bool
 	onLog      func(string)
@@ -56,7 +58,7 @@ type Supervisor struct {
 func New(nodeBin, scriptPath, configPath string, port int, onLog func(string)) *Supervisor {
 	return &Supervisor{
 		nodeBin: nodeBin, scriptPath: scriptPath, configPath: configPath,
-		apiURL: fmt.Sprintf("http://127.0.0.1:%d", port), onLog: onLog,
+		apiURL: fmt.Sprintf("http://127.0.0.1:%d", port), port: port, onLog: onLog,
 	}
 }
 
@@ -68,6 +70,12 @@ func (s *Supervisor) Start() error {
 	}
 	if _, err := os.Stat(s.scriptPath); err != nil {
 		return fmt.Errorf("andmu-bridge 脚本不存在: %s", s.scriptPath)
+	}
+	// 端口被残留进程占着时，新进程会立刻退出且只留一句 exit status，用户看不懂
+	if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.port)); err != nil {
+		return fmt.Errorf("端口 %d 已被占用（可能有残留的 andmu-bridge/node 进程），请结束该进程后重试", s.port)
+	} else {
+		_ = ln.Close()
 	}
 	cmd := exec.Command(s.nodeBin, s.scriptPath, "--config="+s.configPath)
 	cmd.Stdout = logWriter{s.onLog}
