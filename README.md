@@ -27,6 +27,14 @@
 包内已含 `rg.exe`（go2rtc 已编译进去）、`runtime/node.exe`（Node 运行时）、
 `bridge/andmu-bridge`、启动脚本与许可文件。**不需要另外安装 Node.js，也不需要配置环境变量。**
 
+排障日志（都在数据目录 `%ProgramData%\rg` 下）：
+
+| 文件 | 内容 |
+|---|---|
+| `rg.log` | RG 主进程日志（含 bridge 输出的转发） |
+| `andmu-bridge.log` | 和目桥接子进程的原始输出，接入报错先看这里 |
+| `go2rtc.log` | go2rtc 自身日志（监听失败、流状态） |
+
 两个包的区别：
 
 | 包 | 体积 | 浏览器来源 | 适用 |

@@ -78,8 +78,14 @@ func (s *Supervisor) Start() error {
 		_ = ln.Close()
 	}
 	cmd := exec.Command(s.nodeBin, s.scriptPath, "--config="+s.configPath)
-	cmd.Stdout = logWriter{s.onLog}
-	cmd.Stderr = logWriter{s.onLog}
+	// 子进程输出同时落到 <数据目录>/andmu-bridge.log，出问题时不用翻控制台
+	var sink io.Writer = logWriter{s.onLog}
+	if f, err := os.OpenFile(filepath.Join(filepath.Dir(s.configPath), "andmu-bridge.log"),
+		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		sink = io.MultiWriter(sink, f) // 文件随进程生命周期保持打开，不能 defer 关闭
+	}
+	cmd.Stdout = sink
+	cmd.Stderr = sink
 	setNoWindow(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
