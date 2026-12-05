@@ -7,10 +7,9 @@ ARG VERSION=dev
 
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN GOPROXY=https://goproxy.cn,direct GOSUMDB=sum.golang.google.cn go mod download
+RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    GOPROXY=https://goproxy.cn,direct GOSUMDB=sum.golang.google.cn \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/rg ./cmd/rg
 
 FROM node:22-alpine
