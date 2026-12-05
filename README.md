@@ -18,14 +18,24 @@
 
 ## 快速开始
 
-### Windows（单 exe，双击即运行）
+### Windows（解压即用，无需安装任何东西）
 
-1. 双击 `scripts\build-windows.bat`，生成 `rg.exe`（**go2rtc 已编译进 exe，无需下载或安装任何额外二进制**）
-2. 双击 `rg.exe`，浏览器打开 `http://localhost:8080`
+1. 下载 Release 中的 `rg-<ver>-windows-amd64.zip`（或 `-full`），解压到任意目录
+2. 双击 `start-rg.bat`，自动打开 `http://localhost:8080`
 3. 首次登录：设置管理员账号 → 设置凭据主密码（**务必记住，丢失不可恢复**）
 
-发布包（Release 页下载）解压后直接双击 `start-rg.bat`：自动启用 andmu-bridge、打开管理面。
-包内已含 `rg.exe`、`bridge/andmu-bridge`、README 与 LICENSE。
+包内已含 `rg.exe`（go2rtc 已编译进去）、`runtime/node.exe`（Node 运行时）、
+`bridge/andmu-bridge`、启动脚本与许可文件。**不需要另外安装 Node.js，也不需要配置环境变量。**
+
+两个包的区别：
+
+| 包 | 体积 | 浏览器来源 | 适用 |
+|---|---|---|---|
+| `rg-<ver>-windows-amd64.zip` | ~35 MB | 系统自带 Edge / Chrome | 绝大多数 Win10/11（Edge 是系统组件） |
+| `rg-<ver>-windows-amd64-full.zip` | ~190 MB | 包内自带 Chromium | 精简系统、离线机器、不确定有没有 Edge |
+
+> 和目 CMCC-V1 依赖浏览器的 WebCodecs 做 H.264 编码，所以必须有一个 Chromium 内核浏览器；
+> `-full` 包把它一起带上，真正做到零依赖。
 
 ### Linux（Docker）
 
@@ -121,10 +131,10 @@ curl -X POST http://localhost:8080/api/andmu/import \
 | `RG_RTSP_BIND` | `127.0.0.1` | RTSP/WebRTC 监听地址；需供外部平台拉流时设为 `0.0.0.0` |
 | `RG_ANDMU_BRIDGE_ENABLED` | `false` | 启用和目 bridge |
 | `RG_ANDMU_BRIDGE_PORT` | `1985` | bridge HTTP/HLS 端口 |
-| `RG_ANDMU_BRIDGE_NODE` | `node` | Node.js 可执行文件 |
+| `RG_ANDMU_BRIDGE_NODE` | 包内 `runtime/node.exe` | Node 运行时；留空时按「包内 > PATH」顺序查找 |
 | `RG_ANDMU_BRIDGE_SCRIPT` | exe 同目录 `bridge/andmu-bridge/index.js` | bridge 脚本路径 |
 | `RG_ANDMU_BRIDGE_PROFILE` | 数据目录下 `edge-bridge-profile` | 浏览器 profile |
-| `RG_ANDMU_BRIDGE_EDGE_BIN` | 自动查找 | Edge/Chrome 路径 |
+| `RG_ANDMU_BRIDGE_EDGE_BIN` | 自动查找 | 浏览器路径；顺序为 包内 `chromium/` > 系统 Edge > Chrome |
 | `RG_ANDMU_BRIDGE_MAX_STREAMS` | `8` | 最大并发采集路数 |
 
 ## 项目结构

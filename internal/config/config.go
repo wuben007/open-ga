@@ -50,7 +50,8 @@ func Default() *Config {
 		SampleEvery: 30,
 		LogLevel:    "info",
 
-		AndmuBridgeEnabled:    false,
+		// 默认开启：发布包自带运行时，双击就能用；脚本缺失时会记警告不影响其他功能
+		AndmuBridgeEnabled:    true,
 		AndmuBridgeNode:       "node",
 		AndmuBridgeScript:     "",
 		AndmuBridgePort:       1985,

@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 rem RG 取流网关 Windows 一键启动
-rem 前置：本机已安装 Node.js 22+ 与 Edge（用于和目 CMCC-V1 接入）
+rem 解压即用：Node 运行时随包分发；浏览器优先用包内 chromium，其次系统 Edge/Chrome。
 
 set "RG_ANDMU_BRIDGE_ENABLED=1"
 set "RG_ANDMU_BRIDGE_SCRIPT=%~dp0bridge\andmu-bridge\index.js"
@@ -21,6 +21,16 @@ if not exist "rg.exe" (
 if not exist "%RG_ANDMU_BRIDGE_SCRIPT%" (
   echo [提示] 未找到 andmu-bridge，和目接入将不可用。
   set "RG_ANDMU_BRIDGE_ENABLED=0"
+)
+if not exist "%~dp0runtime\node.exe" (
+  if not exist "%~dp0runtime\node\node.exe" (
+    echo [提示] 包内未找到 Node 运行时，将尝试使用系统已安装的 Node.js。
+  )
+)
+if exist "%~dp0chromium\chrome.exe" (
+  set "RG_ANDMU_BRIDGE_EDGE_BIN=%~dp0chromium\chrome.exe"
+) else if exist "%~dp0chromium\chrome-win64\chrome.exe" (
+  set "RG_ANDMU_BRIDGE_EDGE_BIN=%~dp0chromium\chrome-win64\chrome.exe"
 )
 
 echo 管理面: http://localhost:8080

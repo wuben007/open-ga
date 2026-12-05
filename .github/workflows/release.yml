@@ -42,18 +42,71 @@ jobs:
           go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o dist/rg.exe ./cmd/rg
           ls -lh dist/rg.exe
 
-      - name: 打包（含 bridge 与一键启动脚本）
+      - name: 下载 Node 运行时（随包分发，用户无需安装）
+        env:
+          NODE_VERSION: v22.23.4
+        run: |
+          case "${{ matrix.arch }}" in
+            amd64) NARCH=x64 ;;
+            arm64) NARCH=arm64 ;;
+          esac
+          curl -fsSL -o node.zip "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-win-${NARCH}.zip"
+          unzip -q node.zip
+          mkdir -p dist/runtime
+          cp "node-${NODE_VERSION}-win-${NARCH}/node.exe" dist/runtime/
+          ls -lh dist/runtime/node.exe
+
+      - name: 解析 Chrome for Testing 版本
+        id: cft
+        if: matrix.arch == 'amd64'
+        run: |
+          V=$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json | jq -r '.channels.Stable.version')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: 缓存 Chromium
+        id: cftcache
+        if: matrix.arch == 'amd64'
+        uses: actions/cache@v5
+        with:
+          path: chrome-win64.zip
+          key: cft-${{ steps.cft.outputs.version }}-win64
+
+      - name: 下载 Chromium（零依赖包用）
+        if: matrix.arch == 'amd64' && steps.cftcache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o chrome-win64.zip \
+            "https://storage.googleapis.com/chrome-for-testing-public/${{ steps.cft.outputs.version }}/win64/chrome-win64.zip"
+          ls -lh chrome-win64.zip
+
+      - name: 打包（标准包：内置 Node，用系统 Edge/Chrome）
         run: |
           NAME="rg-${VERSION}-windows-${{ matrix.arch }}"
           mkdir -p "dist/$NAME"
           cp dist/rg.exe "dist/$NAME/"
+          cp -r dist/runtime "dist/$NAME/"
           cp README.md LICENSE NOTICE "dist/$NAME/"
           cp scripts/start-rg.bat "dist/$NAME/"
           mkdir -p "dist/$NAME/bridge"
           cp -r bridge/andmu-bridge "dist/$NAME/bridge/"
           rm -rf "dist/$NAME/bridge/andmu-bridge/hls"
           (cd dist && zip -qr "$NAME.zip" "$NAME" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
-          rm -rf "dist/$NAME" dist/rg.exe
+
+      - name: 打包（零依赖包：再内置 Chromium）
+        if: matrix.arch == 'amd64'
+        run: |
+          NAME="rg-${VERSION}-windows-${{ matrix.arch }}-full"
+          cp -r "dist/rg-${VERSION}-windows-${{ matrix.arch }}" "dist/$NAME"
+          mkdir -p "dist/$NAME/chromium"
+          unzip -q chrome-win64.zip -d /tmp/cft
+          cp -r /tmp/cft/chrome-win64/. "dist/$NAME/chromium/"
+          (cd dist && zip -qr "$NAME.zip" "$NAME" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
+          rm -rf "dist/$NAME"
+
+      - name: 清理中间产物
+        run: |
+          rm -rf dist/rg.exe dist/runtime
+          find dist -maxdepth 1 -type d -name 'rg-*-windows-*' -exec rm -rf {} +
+          ls -lh dist
 
       - uses: actions/upload-artifact@v7
         with:

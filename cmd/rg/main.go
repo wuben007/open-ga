@@ -127,14 +127,20 @@ func main() {
 				exe, _ := os.Executable()
 				script = filepath.Join(filepath.Dir(exe), "bridge", "andmu-bridge", "index.js")
 			}
-			bridgeSup = bridge.New(cfg.AndmuBridgeNode, script, bridgeConfigPath,
-				cfg.AndmuBridgePort, func(line string) { logger.Info("andmu-bridge", "line", line) })
-			if err := bridgeSup.Start(); err != nil {
+			nodeBin, err := bridge.ResolveNode(cfg.AndmuBridgeNode)
+			if err != nil {
 				logger.Warn("andmu-bridge 未能启动", "err", err)
 			} else {
-				logger.Info("andmu-bridge 已启动", "port", cfg.AndmuBridgePort)
+				logger.Info("andmu-bridge 运行时", "node", nodeBin, "browser", bridge.ResolveBrowser(cfg.AndmuBridgeEdgeBin))
+				bridgeSup = bridge.New(nodeBin, script, bridgeConfigPath,
+					cfg.AndmuBridgePort, func(line string) { logger.Info("andmu-bridge", "line", line) })
+				if err := bridgeSup.Start(); err != nil {
+					logger.Warn("andmu-bridge 未能启动", "err", err)
+				} else {
+					logger.Info("andmu-bridge 已启动", "port", cfg.AndmuBridgePort)
+				}
+				defer bridgeSup.Stop()
 			}
-			defer bridgeSup.Stop()
 		}
 	}
 

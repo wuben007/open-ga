@@ -54,14 +54,24 @@ function log(...args) {
 }
 
 function findEdge(explicit) {
-  if (explicit) return explicit;
+  const pkgRoot = path.resolve(__dirname, '..', '..');
   const candidates = [
+    explicit,
+    process.env.ANDMU_BRIDGE_EDGE_BIN,
+    // 随包分发的浏览器：解压即用，不依赖机器上装没装 Edge
+    path.join(pkgRoot, 'chromium', 'chrome.exe'),
+    path.join(pkgRoot, 'chromium', 'chrome-win64', 'chrome.exe'),
+    path.join(pkgRoot, 'chromium', 'msedge.exe'),
+    path.join(pkgRoot, 'chromium', 'chrome-linux64', 'chrome'),
+    path.join(pkgRoot, 'chromium', 'chrome-linux', 'chrome'),
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
     'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-    '/usr/bin/microsoft-edge', '/usr/bin/chromium', '/usr/bin/google-chrome'
-  ];
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    '/usr/bin/microsoft-edge', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'
+  ].filter(Boolean);
   for (const c of candidates) if (fs.existsSync(c)) return c;
-  throw new Error('未找到 Edge/Chrome，请通过 edge_bin 指定');
+  throw new Error('未找到可用浏览器：发布包内应包含 chromium/ 目录；若使用源码运行请安装 Edge 或 Chrome');
 }
 
 async function ensureEdge() {
@@ -402,8 +412,9 @@ async function main() {
   try {
     await startAll();
   } catch (e) {
-    log('启动失败', e.stack || e.message);
-    process.exitCode = 1;
+    // 首次启动常常还没登录、也还没导入设备，采集失败属正常；
+    // 这里只记日志，保持 HTTP 常驻，等用户在网页里导入后再由 /refresh 触发。
+    log('启动采集失败（服务继续运行）', e.message);
   }
 }
 

@@ -198,7 +198,7 @@ func BuildConfig(cfg *config.Config, st *store.Store, km *crypto.Manager) (Confi
 		Listen:      fmt.Sprintf("127.0.0.1:%d", cfg.AndmuBridgePort),
 		DebugPort:   9223,
 		UserDataDir: cfg.AndmuBridgeProfile,
-		EdgeBin:     cfg.AndmuBridgeEdgeBin,
+		EdgeBin:     ResolveBrowser(cfg.AndmuBridgeEdgeBin),
 		HlsDir:      filepath.Join(cfg.DataDir, "hls"),
 		MaxStreams:  cfg.AndmuBridgeMaxStreams,
 	}
