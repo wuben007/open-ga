@@ -147,7 +147,15 @@ async function openHomePage(overrides = {}) {
   const c = await new CDPClient(t.webSocketDebuggerUrl, 'home').connect();
   await c.send('Runtime.enable');
   await c.send('Page.enable');
-  await new Promise(r => setTimeout(r, 1500));
+  // 新标签页可能还停在 about:blank，此时页面里的相对路径 fetch 无法解析，
+  // 会报 "Failed to parse URL from /fe-server/..."。等页面真正落到 andmu 域再继续。
+  for (let i = 0; i < 40; i++) {
+    let href = '';
+    try { href = await c.evaluate('location.href'); } catch { href = ''; }
+    if (href && href.includes('andmu.cn')) break;
+    if (i === 0) { try { await c.send('Page.navigate', { url: HOME_URL }); } catch { /* ignore */ } }
+    await new Promise(r => setTimeout(r, 500));
+  }
   await ensureSession(c, false, overrides);
   return c;
 }
