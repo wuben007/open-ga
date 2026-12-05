@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -51,6 +52,15 @@ func main() {
 	}
 	logger.Info("RG 启动", "listen", cfg.Listen, "data_dir", cfg.DataDir)
 
+	// 控制台 + 文件双写：用户报障时可直接取 <data_dir>/rg.log，不必靠肉眼抄窗口
+	logPath := filepath.Join(cfg.DataDir, "rg.log")
+	if lf := openLogFile(logPath); lf != nil {
+		defer lf.Close()
+		logger = slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, lf), &slog.HandlerOptions{Level: slog.LevelInfo}))
+		slog.SetDefault(logger)
+		logger.Info("日志文件", "path", logPath)
+	}
+
 	// 数据库
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
@@ -81,7 +91,7 @@ func main() {
 	_ = st.SetSetting("rtsp_credentials", string(credJSON))
 
 	// go2rtc 已编译进本程序，在进程内直接启动，无需外部二进制。
-	if err := go2rtc.StartEmbedded(g2cCfgPath); err != nil {
+	if err := go2rtc.StartEmbedded(g2cCfgPath, cfg.RTSPPort, cfg.RTSPBind); err != nil {
 		logger.Error("内嵌 go2rtc 启动失败", "err", err)
 		os.Exit(1)
 	}
@@ -99,8 +109,11 @@ func main() {
 		if err := bridge.WriteConfig(bridgeConfigPath, bc); err != nil {
 			return err
 		}
-		if bridgeSup != nil && bridgeSup.Running() {
-			_ = bridgeSup.Stop()
+		if bridgeSup != nil {
+			// 进程已退出（崩溃或被杀）时也要重新拉起，否则配置更新后永远不生效
+			if bridgeSup.Running() {
+				_ = bridgeSup.Stop()
+			}
 			return bridgeSup.Start()
 		}
 		return nil
@@ -213,3 +226,21 @@ func ensureRTSPCredentials(st *store.Store) (string, string, error) {
 	_ = model.Stream{} // 保持 model 引用
 	return user, pass, nil
 }
+
+// openLogFile 打开日志文件，超过 8MB 时滚动一份 rg.log.1。
+func openLogFile(path string) *logFile {
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 8<<20 {
+		_ = os.Remove(path + ".1")
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil
+	}
+	return &logFile{f: f}
+}
+
+type logFile struct{ f *os.File }
+
+func (l *logFile) Write(p []byte) (int, error) { return l.f.Write(p) }
+func (l *logFile) Close() error                { return l.f.Close() }

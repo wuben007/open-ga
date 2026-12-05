@@ -136,13 +136,19 @@ func (s *Supervisor) GetJSON(path string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// PostJSON 通用 POST 代理。
+// PostJSON 通用 POST 代理（默认 20s 超时）。
 func (s *Supervisor) PostJSON(path string, body any) ([]byte, error) {
+	return s.PostJSONTimeout(path, body, 20*time.Second)
+}
+
+// PostJSONTimeout 带自定义超时的 POST 代理。和目登录要拉起浏览器并等页面就绪，
+// 默认 20s 不够，调用方需按场景放宽。
+func (s *Supervisor) PostJSONTimeout(path string, body any, timeout time.Duration) ([]byte, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Post(s.apiURL+path, "application/json", bytesReader(b))
 	if err != nil {
 		return nil, err
@@ -150,6 +156,13 @@ func (s *Supervisor) PostJSON(path string, body any) ([]byte, error) {
 	defer resp.Body.Close()
 	out, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
+		// bridge 的报错是 {"error":"..."}，取出来直接给用户看
+		var e struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(out, &e) == nil && e.Error != "" {
+			return nil, fmt.Errorf("%s", e.Error)
+		}
 		return nil, fmt.Errorf("bridge %s 返回 %d: %s", path, resp.StatusCode, string(out))
 	}
 	return out, nil

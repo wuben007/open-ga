@@ -157,7 +157,55 @@ func urlQueryEscape(s string) string {
 }
 
 // StartEmbedded 在进程内启动 go2rtc（只能调用一次）。
-func StartEmbedded(configPath string) error { return bridge.Start(configPath) }
+func StartEmbedded(configPath string, rtspPort int, bind string) error {
+	// 端口预检：go2rtc 的 listen 失败只写日志不返回错误，而且 1984 探活会打到别的实例上，
+	// 所以必须在启动前自己确认端口空闲，否则会出现“显示已启动、实际全都没起来”。
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+	if err := portFree("127.0.0.1:1984"); err != nil {
+		return fmt.Errorf("go2rtc API 端口 1984 已被占用（可能有另一个 RG/go2rtc 在运行）: %w", err)
+	}
+	if err := portFree(net.JoinHostPort(bind, strconv.Itoa(rtspPort))); err != nil {
+		return fmt.Errorf("RTSP 端口 %d 已被占用: %w", rtspPort, err)
+	}
+	if err := portFreeUDP(net.JoinHostPort(bind, "8555")); err != nil {
+		return fmt.Errorf("WebRTC 端口 8555/udp 已被占用: %w", err)
+	}
+	if err := bridge.Start(configPath); err != nil {
+		return err
+	}
+	// 等 API 真正可用；5 秒内不通说明启动过程出了问题
+	c := NewEmbedded()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := c.Ping(); err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("go2rtc 已加载但 API 不可用，详情见数据目录下 go2rtc.log")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// portFree 检查 TCP 端口能否监听。
+func portFree(addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return ln.Close()
+}
+
+// portFreeUDP 检查 UDP 端口能否监听。
+func portFreeUDP(addr string) error {
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		return err
+	}
+	return pc.Close()
+}
 
 // EmbeddedRunning 返回内嵌 go2rtc 是否已启动。
 func EmbeddedRunning() bool { return bridge.Running() }
@@ -306,6 +354,11 @@ func WriteConfig(path string, username, password string, rtspPort int, bind stri
 		"rtsp":    map[string]any{"listen": net.JoinHostPort(bind, strconv.Itoa(rtspPort)), "username": username, "password": password},
 		"webrtc":  map[string]any{"listen": net.JoinHostPort(bind, "8555")},
 		"streams": map[string]any{},
+		// go2rtc 自带日志默认只打到 stdout，进程被关掉就没了；落盘到数据目录便于排查
+		"log": map[string]any{
+			"output": "file:" + filepath.Join(filepath.Dir(path), "go2rtc.log"),
+			"format": "text",
+		},
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

@@ -86,8 +86,16 @@ async function ensureEdge() {
   log('启动浏览器', bin, `debug=${cfg.debugPort}`);
   const proc = spawn(bin, args, { stdio: 'ignore', detached: false });
   proc.on('error', e => log('浏览器启动失败', e.message));
+  proc.on('exit', code => log('浏览器进程退出', `code=${code}`));
   state.edgeProc = proc;
-  if (!await waitDebugPort(cfg.debugPort, 25000)) throw new Error('浏览器调试端口未就绪');
+  if (!await waitDebugPort(cfg.debugPort, 25000)) {
+    // 同一 user-data-dir 已有 Edge 在跑时，新进程会并入旧实例，调试端口不会打开
+    throw new Error(
+      `浏览器调试端口 ${cfg.debugPort} 未就绪。` +
+      `常见原因：已有 Edge 窗口占用同一 profile（${cfg.userDataDir}）。` +
+      '请关闭该 Edge 窗口后重试，或删除 profile 目录重新登录。'
+    );
+  }
 }
 
 async function ensureSession(c, force = false, overrides = {}) {
@@ -115,7 +123,15 @@ async function ensureSession(c, force = false, overrides = {}) {
 }
 
 async function openHomePage(overrides = {}) {
-  const targets = await listTargets(cfg.debugPort);
+  // 浏览器可能被用户关掉或自己崩溃；每次开页面都先确保调试端口可用，
+  // 否则 /discover 会直接抛 "fetch failed"，用户完全看不出原因。
+  await ensureEdge();
+  let targets;
+  try {
+    targets = await listTargets(cfg.debugPort);
+  } catch (e) {
+    throw new Error(`连接浏览器调试端口 ${cfg.debugPort} 失败（${e.message}），请稍后重试`);
+  }
   let t = targets.find(x => x.type === 'page' && x.url.includes('www.andmu.cn'));
   if (!t) t = await createTarget(cfg.debugPort, HOME_URL);
   const c = await new CDPClient(t.webSocketDebuggerUrl, 'home').connect();

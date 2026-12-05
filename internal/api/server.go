@@ -388,6 +388,12 @@ func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = s.store.AddLog("admin", "create", st.Name, "plugin="+st.PluginType)
+	// cmcc-v1 的采集由 andmu-bridge 负责，必须重建配置并重启采集才会真正出流
+	if st.PluginType == "cmcc-v1" && s.rebuildBridge != nil {
+		if err := s.rebuildBridge(); err != nil {
+			s.logger.Warn("重建 andmu-bridge 配置失败", "err", err)
+		}
+	}
 	writeJSON(w, 201, st)
 }
 
@@ -467,6 +473,12 @@ func (s *Server) handleDeleteStream(w http.ResponseWriter, r *http.Request) {
 		_ = s.client.DeleteStream(name)
 	}
 	_ = s.store.AddLog("admin", "delete", name, "")
+	// 同步清掉 bridge 配置里的采集项，否则会留下指向已删流的僵尸条目
+	if s.rebuildBridge != nil {
+		if err := s.rebuildBridge(); err != nil {
+			s.logger.Warn("重建 andmu-bridge 配置失败", "err", err)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -555,10 +567,34 @@ type andmuDevice struct {
 	Token  string `json:"token"`
 }
 
+// ensureBridge 确保 andmu-bridge 进程与 HTTP 接口就绪。
+// 用户可能手动关掉浏览器、Node 进程也可能崩过，这里统一做一次自愈。
+func (s *Server) ensureBridge() error {
+	if s.bridge == nil {
+		return fmt.Errorf("andmu-bridge 未启用，请设置 RG_ANDMU_BRIDGE_ENABLED=1")
+	}
+	if _, err := s.bridge.Health(); err == nil {
+		return nil
+	}
+	if s.rebuildBridge != nil {
+		if err := s.rebuildBridge(); err != nil {
+			return fmt.Errorf("启动 andmu-bridge 失败: %w", err)
+		}
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := s.bridge.Health(); err == nil {
+			return nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("andmu-bridge 未就绪，请确认已安装 Node.js 22+ 并查看控制台日志")
+}
+
 // handleAndmuImport 一次导入账号下所有在线摄像头，自动为每台设备创建流。
 func (s *Server) handleAndmuImport(w http.ResponseWriter, r *http.Request) {
-	if s.bridge == nil {
-		writeError(w, 503, "andmu-bridge 未启用，请设置 RG_ANDMU_BRIDGE_ENABLED=1")
+	if err := s.ensureBridge(); err != nil {
+		writeError(w, 503, err.Error())
 		return
 	}
 	var req struct {
@@ -573,9 +609,9 @@ func (s *Server) handleAndmuImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "请输入和目账号和密码")
 		return
 	}
-	b, err := s.bridge.PostJSON("/discover", map[string]string{
+	b, err := s.bridge.PostJSONTimeout("/discover", map[string]string{
 		"account": req.Account, "password": req.Password,
-	})
+	}, 150*time.Second)
 	if err != nil {
 		writeError(w, 502, "发现设备失败: "+err.Error())
 		return
