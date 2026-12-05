@@ -14,20 +14,33 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	bridge "github.com/AlexxIT/go2rtc/rgbridge"
 )
 
-// Client 调用 go2rtc API。
+// Client 调用 go2rtc。默认进程内直连（go2rtc 已编译进本程序）；
+// BaseURL 非空时走 HTTP 模式，便于对接外部 go2rtc 或测试。
 type Client struct {
-	BaseURL string
-	HTTP    *http.Client
+	BaseURL  string
+	HTTP     *http.Client
+	embedded bool
 }
 
+// New 创建走 HTTP REST 的客户端，主要用于对接外部 go2rtc 与单元测试。
 func New(baseURL string) *Client {
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		HTTP:    &http.Client{Timeout: 8 * time.Second},
 	}
 }
+
+// NewEmbedded 创建进程内直连客户端，go2rtc 与本程序在同一进程运行。
+func NewEmbedded() *Client {
+	return &Client{embedded: true}
+}
+
+// Embedded 返回是否为进程内模式。
+func (c *Client) Embedded() bool { return c.embedded }
 
 // StreamsResponse 对应 GET /api/streams 的响应结构。
 type StreamsResponse map[string]StreamInfo
@@ -52,6 +65,9 @@ type Consumer struct {
 
 // Streams 拉取全部流状态。
 func (c *Client) Streams() (StreamsResponse, error) {
+	if c.embedded {
+		return embeddedStreams()
+	}
 	resp, err := c.HTTP.Get(c.BaseURL + "/api/streams")
 	if err != nil {
 		return nil, err
@@ -68,8 +84,31 @@ func (c *Client) Streams() (StreamsResponse, error) {
 	return out, nil
 }
 
-// AddStream 注册流（POST /api/streams/add?src=...&dst=...）。
+// AddStream 注册流。进程内直连 go2rtc streams.Patch；
+// HTTP 模式使用 go2rtc 实际支持的 PATCH /api/streams?src=...&name=...。
 func (c *Client) AddStream(name, source string) error {
+	if c.embedded {
+		return bridge.AddStream(name, source)
+	}
+	req, err := http.NewRequest(http.MethodPatch,
+		fmt.Sprintf("%s/api/streams?src=%s&name=%s", c.BaseURL, urlQueryEscape(source), urlQueryEscape(name)), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("添加流失败 %d: %s", resp.StatusCode, string(body))
+	}
+	return nil
+}
+
+// AddStreamLegacy 保留旧路径以兼容非标准 go2rtc 构建（一般不应使用）。
+func (c *Client) AddStreamLegacy(name, source string) error {
 	url := fmt.Sprintf("%s/api/streams/add?src=%s&dst=%s", c.BaseURL, urlQueryEscape(source), urlQueryEscape(name))
 	resp, err := c.HTTP.Post(url, "application/json", nil)
 	if err != nil {
@@ -85,7 +124,10 @@ func (c *Client) AddStream(name, source string) error {
 
 // DeleteStream 删除流。
 func (c *Client) DeleteStream(name string) error {
-	req, err := http.NewRequest(http.MethodDelete, c.BaseURL+"/api/streams/delete?src="+urlQueryEscape(name), nil)
+	if c.embedded {
+		return bridge.DeleteStream(name)
+	}
+	req, err := http.NewRequest(http.MethodDelete, c.BaseURL+"/api/streams?src="+urlQueryEscape(name), nil)
 	if err != nil {
 		return err
 	}
@@ -110,6 +152,31 @@ func (c *Client) Ping() error {
 func urlQueryEscape(s string) string {
 	// 使用标准库避免引入额外依赖
 	return newURLEncoder(s)
+}
+
+// StartEmbedded 在进程内启动 go2rtc（只能调用一次）。
+func StartEmbedded(configPath string) error { return bridge.Start(configPath) }
+
+// EmbeddedRunning 返回内嵌 go2rtc 是否已启动。
+func EmbeddedRunning() bool { return bridge.Running() }
+
+// EmbeddedVersion 是内嵌 go2rtc 的版本号。
+const EmbeddedVersion = bridge.Version
+
+func embeddedStreams() (StreamsResponse, error) {
+	raw, err := bridge.Streams()
+	if err != nil {
+		return nil, err
+	}
+	out := make(StreamsResponse, len(raw))
+	for name, data := range raw {
+		var info StreamInfo
+		if err := json.Unmarshal(data, &info); err != nil {
+			continue
+		}
+		out[name] = info
+	}
+	return out, nil
 }
 
 // Supervisor 管理 go2rtc 子进程的生命周期。

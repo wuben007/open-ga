@@ -1,6 +1,6 @@
 # RG 取流网关 - 多架构 Linux 镜像
 # 构建: docker buildx build --platform linux/amd64,linux/arm64 -t rg:latest .
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG VERSION=dev
@@ -28,18 +28,13 @@ LABEL org.opencontainers.image.title="RG 取流网关" \
 RUN apk add --no-cache ca-certificates tzdata chromium nss freetype harfbuzz \
     && chromium --version
 
-# 按目标架构安装 go2rtc（版本锁定，见 README）
-ARG GO2RTC_VERSION=1.9.12
-ADD https://github.com/AlexxIT/go2rtc/releases/download/v${GO2RTC_VERSION}/go2rtc_linux_${TARGETARCH} /usr/local/bin/go2rtc
-RUN chmod +x /usr/local/bin/go2rtc
-
+# go2rtc 已随 RG 源码编译进单一可执行文件，无需单独安装 go2rtc 二进制。
 COPY --from=build /out/rg /usr/local/bin/rg
 COPY bridge/andmu-bridge /opt/rg/andmu-bridge
 RUN mkdir -p /data && chmod 700 /data
 
 ENV RG_LISTEN=0.0.0.0:8080
 ENV RG_DATA_DIR=/data
-ENV RG_GO2RTC_BIN=/usr/local/bin/go2rtc
 ENV RG_ANDMU_BRIDGE_ENABLED=1
 ENV RG_ANDMU_BRIDGE_NODE=node
 ENV RG_ANDMU_BRIDGE_SCRIPT=/opt/rg/andmu-bridge/index.js

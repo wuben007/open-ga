@@ -9,7 +9,7 @@
 | 数据层 | SQLite + WAL，8 张表，纯 Go 驱动（无 CGO） |
 | 凭据加密 | AES-256-GCM，独立 IV，Argon2id 主密码派生，key_version 轮转 |
 | **数据导入导出** | **全量加密归档 `.rgbak`：流、凭据、插件、告警规则/事件、用户、设置、操作日志。支持预览(dry-run)、三种冲突策略、原子导入** |
-| go2rtc 集成 | REST API 注册/删除流，子进程管理，自动恢复已注册流 |
+| **go2rtc 内嵌** | **go2rtc v1.9.12 源码随仓库分发、编译进单一 exe；进程内直连 streams API，无需外部二进制与 REST 回环；自动恢复已注册流** |
 | **和目 CMCC-V1 接入** | **andmu-bridge：自动登录并发现一个账号下的全部摄像头，逐路转成 HLS 供 go2rtc 读取；支持自动重连与播放器票据刷新** |
 | 告警引擎 | 30s 采样，4 条规则（离线/无数据/低码率/频繁重连），静默期，邮件+Webhook |
 | 管理面 API | 流 CRUD、诊断、健康检查、事件、日志、设置、SP 凭据接口 |
@@ -18,12 +18,11 @@
 
 ## 快速开始
 
-### Windows（单 exe）
+### Windows（单 exe，双击即运行）
 
-1. 从 [go2rtc Releases](https://github.com/AlexxIT/go2rtc/releases) 下载 `go2rtc_windows_amd64.zip`，解压出 `go2rtc.exe` 放到 `bin/`
-2. 双击 `scripts\build-windows.bat`，生成 `rg.exe`
-3. 运行 `rg.exe`，浏览器打开 `http://localhost:8080`
-4. 首次登录：设置管理员账号 → 设置凭据主密码（**务必记住，丢失不可恢复**）
+1. 双击 `scripts\build-windows.bat`，生成 `rg.exe`（**go2rtc 已编译进 exe，无需下载或安装任何额外二进制**）
+2. 双击 `rg.exe`，浏览器打开 `http://localhost:8080`
+3. 首次登录：设置管理员账号 → 设置凭据主密码（**务必记住，丢失不可恢复**）
 
 发布包（Release 页下载）解压后直接双击 `start-rg.bat`：自动启用 andmu-bridge、打开管理面。
 包内已含 `rg.exe`、`bridge/andmu-bridge`、README 与 LICENSE。
@@ -47,7 +46,7 @@ docker run -d --name rg --restart unless-stopped \
 
 > 使用 host 网络是为了 go2rtc 的 RTSP 输出与 ONVIF 组播发现。
 > 管理面 8080 可映射到内网；1984/8554 只绑定 127.0.0.1。
-> 镜像内置 Node 22、Chromium 与 go2rtc，并默认开启 andmu-bridge（headless 模式），
+> 镜像内置 Node 22、Chromium 与 go2rtc（已编译进 rg），并默认开启 andmu-bridge（headless 模式），
 > 开箱即可导入和目设备；首次使用仍需在 Web 界面设置凭据主密码。
 
 ## 导入导出详解
@@ -110,8 +109,8 @@ curl -X POST http://localhost:8080/api/andmu/import \
 |---|---|---|
 | `RG_LISTEN` | `0.0.0.0:8080` | 管理面监听 |
 | `RG_DATA_DIR` | `%ProgramData%\rg` / `/var/lib/rg` | 数据目录 |
-| `RG_GO2RTC_API` | `http://127.0.0.1:1984` | go2rtc API |
-| `RG_GO2RTC_BIN` | 自动查找 | go2rtc 路径 |
+| ~~`RG_GO2RTC_API`~~ | 已废弃 | go2rtc 已内嵌，进程内直连（保留仅为兼容旧配置） |
+| ~~`RG_GO2RTC_BIN`~~ | 已废弃 | go2rtc 已编译进 exe，无需外部二进制 |
 | `RG_CONFIG` | 空 | JSON 配置文件路径 |
 | `RG_ANDMU_BRIDGE_ENABLED` | `false` | 启用和目 bridge |
 | `RG_ANDMU_BRIDGE_PORT` | `1985` | bridge HTTP/HLS 端口 |
@@ -131,8 +130,9 @@ rg/
     store/                SQLite + 迁移 + CRUD
     crypto/               AES-GCM + Argon2id + 轮转
     backup/               全量导入导出
-    go2rtc/               API 客户端 + 进程管理（Windows/Linux 分文件）
+    go2rtc/               内嵌 go2rtc 客户端（进程内直连 + 兼容 HTTP 模式）
     bridge/               andmu-bridge 子进程管理与配置生成
+  third_party/go2rtc/     go2rtc v1.9.12 完整源码（MIT），含 rgbridge 桥接包
     alert/                采样 + 规则 + 通知
     api/                  HTTP handler + 鉴权 + 静态资源
     model/                领域模型

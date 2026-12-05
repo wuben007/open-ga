@@ -80,25 +80,13 @@ func main() {
 	})
 	_ = st.SetSetting("rtsp_credentials", string(credJSON))
 
-	sup := go2rtc.NewSupervisor(cfg.Go2rtcBin, g2cCfgPath, func(line string) {
-		logger.Info("go2rtc", "line", line)
-	})
-	if err := sup.Start(); err != nil {
-		logger.Warn("go2rtc 未能启动（管理面继续运行）", "err", err)
-	} else {
-		logger.Info("go2rtc 已启动")
+	// go2rtc 已编译进本程序，在进程内直接启动，无需外部二进制。
+	if err := go2rtc.StartEmbedded(g2cCfgPath); err != nil {
+		logger.Error("内嵌 go2rtc 启动失败", "err", err)
+		os.Exit(1)
 	}
-	defer sup.Stop()
-
-	client := go2rtc.New(cfg.Go2rtcAPI)
-	// 等待 go2rtc 就绪
-	for i := 0; i < 20; i++ {
-		if client.Ping() == nil {
-			logger.Info("go2rtc API 就绪")
-			break
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
+	client := go2rtc.NewEmbedded()
+	logger.Info("go2rtc 已内嵌启动", "version", go2rtc.EmbeddedVersion)
 
 	// andmu-bridge：把和目 P2P 摄像头转成 HLS 供 go2rtc 读取。
 	bridgeConfigPath := filepath.Join(cfg.DataDir, "andmu-bridge.json")

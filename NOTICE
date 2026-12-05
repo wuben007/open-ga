@@ -1,0 +1,11 @@
+RG 取流网关包含以下第三方源码：
+
+go2rtc v1.9.12
+  Source: https://github.com/AlexxIT/go2rtc
+  Copyright (c) 2022 Alexey Khit
+  License: MIT (full text in third_party/go2rtc/LICENSE)
+
+go2rtc 源码以本地 Go module 形式存放于 third_party/go2rtc/，
+在构建时被静态编译进 rg 可执行文件，运行时无需外部依赖。
+原始源码未作功能性修改；rgbridge/ 目录为 RG 增加的桥接层，
+用于在 RG 进程内初始化 go2rtc 各模块并暴露流管理 API。
