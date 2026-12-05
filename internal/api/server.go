@@ -573,22 +573,30 @@ func (s *Server) ensureBridge() error {
 	if s.bridge == nil {
 		return fmt.Errorf("andmu-bridge 未启用，请设置 RG_ANDMU_BRIDGE_ENABLED=1")
 	}
-	if _, err := s.bridge.Health(); err == nil {
-		return nil
-	}
-	if s.rebuildBridge != nil {
-		if err := s.rebuildBridge(); err != nil {
-			return fmt.Errorf("启动 andmu-bridge 失败: %w", err)
-		}
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
+	var lastErr error
+	// 首次运行 node.exe 可能被杀软扫描导致启动失败，重试两轮即可自愈
+	for attempt := 1; attempt <= 3; attempt++ {
 		if _, err := s.bridge.Health(); err == nil {
 			return nil
 		}
-		time.Sleep(300 * time.Millisecond)
+		if s.rebuildBridge != nil {
+			if err := s.rebuildBridge(); err != nil {
+				lastErr = err
+				time.Sleep(time.Second)
+				continue
+			}
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := s.bridge.Health(); err == nil {
+				return nil
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		lastErr = fmt.Errorf("第 %d 次启动未就绪", attempt)
+		time.Sleep(time.Second)
 	}
-	return fmt.Errorf("andmu-bridge 未就绪，请确认已安装 Node.js 22+ 并查看控制台日志")
+	return fmt.Errorf("andmu-bridge 未就绪（%v）：请查看 %s 下的 rg.log，确认 runtime/node.exe 未被安全软件拦截", lastErr, s.cfg.DataDir)
 }
 
 // handleAndmuImport 一次导入账号下所有在线摄像头，自动为每台设备创建流。
