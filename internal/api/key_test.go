@@ -130,3 +130,51 @@ func TestStaticAssetsNotCached(t *testing.T) {
 		t.Fatalf("静态资源应带 no-store，实际 %q", cc)
 	}
 }
+
+// 未登录时任何伪造 token 都不能读接口：这些接口能拿到解密后的摄像头密码。
+func TestAuthRejectsForgedToken(t *testing.T) {
+	h, _, auth := newTestServer(t)
+
+	for _, tok := range []string{"", "1234567890123456", "aaaaaaaaaaaaaaaaaaaaaaaa"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/streams", nil)
+		if tok != "" {
+			req.Header.Set("X-RG-Token", tok)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("token=%q 应被拒绝，实际 %d %s", tok, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 合法会话仍然可用
+	req := httptest.NewRequest(http.MethodGet, "/api/streams", nil)
+	auth(req)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("合法 token 应通过，实际 %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// 凭据库锁定时创建带凭据的流必须失败，且不能留下一条没有密码的半成品记录。
+func TestCreateStreamDoesNotLeaveHalfWrittenRow(t *testing.T) {
+	h, _, auth := newTestServer(t)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/streams", strings.NewReader(
+		`{"name":"cam-x","plugin_type":"cmcc-v1","enabled":true,"fields":{"mac":"AA:BB:CC:DD:EE:02","account":"1","password":"2"}}`))
+	auth(req)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("锁定状态建流应返回 423，实际 %d %s", rec.Code, rec.Body.String())
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/api/streams", nil)
+	auth(listReq)
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if strings.Contains(listRec.Body.String(), "cam-x") {
+		t.Fatalf("建流失败后不应残留记录: %s", listRec.Body.String())
+	}
+}

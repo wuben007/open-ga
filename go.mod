@@ -7,6 +7,7 @@ replace github.com/AlexxIT/go2rtc => ./third_party/go2rtc
 require (
 	github.com/AlexxIT/go2rtc v0.0.0-00010101000000-000000000000
 	golang.org/x/crypto v0.43.0
+	golang.org/x/sys v0.37.0
 	modernc.org/sqlite v1.34.5
 )
 
@@ -45,7 +46,6 @@ require (
 	golang.org/x/mod v0.29.0 // indirect
 	golang.org/x/net v0.46.0 // indirect
 	golang.org/x/sync v0.17.0 // indirect
-	golang.org/x/sys v0.37.0 // indirect
 	golang.org/x/tools v0.38.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.55.3 // indirect

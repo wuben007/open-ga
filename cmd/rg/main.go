@@ -114,48 +114,28 @@ func main() {
 	logger.Info("go2rtc 已内嵌启动", "version", go2rtc.EmbeddedVersion)
 
 	// andmu-bridge：把和目 P2P 摄像头转成 HLS 供 go2rtc 读取。
+	// 只有配置了和目账号才启动，另有 30 秒巡检负责把挂掉的插件重新拉起。
 	bridgeConfigPath := filepath.Join(cfg.DataDir, "andmu-bridge.json")
-	var bridgeSup *bridge.Supervisor
-	rebuildBridge := func() error {
-		bc, err := bridge.BuildConfig(cfg, st, km)
-		if err != nil {
-			return err
-		}
-		if err := bridge.WriteConfig(bridgeConfigPath, bc); err != nil {
-			return err
-		}
-		if bridgeSup != nil {
-			// 进程已退出（崩溃或被杀）时也要重新拉起，否则配置更新后永远不生效
-			if bridgeSup.Running() {
-				_ = bridgeSup.Stop()
-			}
-			return bridgeSup.Start()
-		}
-		return nil
-	}
+	var bridgeMgr *bridge.Manager
 	if cfg.AndmuBridgeEnabled {
-		if err := rebuildBridge(); err != nil {
-			logger.Warn("生成 andmu-bridge 配置失败", "err", err)
+		mgr, err := bridge.NewManager(cfg, st, km, bridgeConfigPath, logger)
+		if err != nil {
+			logger.Warn("andmu-bridge 未就绪", "err", err)
 		} else {
-			script := cfg.AndmuBridgeScript
-			if script == "" {
-				exe, _ := os.Executable()
-				script = filepath.Join(filepath.Dir(exe), "bridge", "andmu-bridge", "index.js")
-			}
-			nodeBin, err := bridge.ResolveNode(cfg.AndmuBridgeNode)
-			if err != nil {
-				logger.Warn("andmu-bridge 未能启动", "err", err)
-			} else {
-				logger.Info("andmu-bridge 运行时", "node", nodeBin, "browser", bridge.ResolveBrowser(cfg.AndmuBridgeEdgeBin))
-				bridgeSup = bridge.New(nodeBin, script, bridgeConfigPath,
-					cfg.AndmuBridgePort, func(line string) { logger.Info("andmu-bridge", "line", line) })
-				if err := bridgeSup.Start(); err != nil {
-					logger.Warn("andmu-bridge 未能启动", "err", err)
+			bridgeMgr = mgr
+			if mgr.AccountConfigured() {
+				if err := mgr.Ensure(); err != nil {
+					logger.Warn("andmu-bridge 启动失败", "err", err)
 				} else {
 					logger.Info("andmu-bridge 已启动", "port", cfg.AndmuBridgePort)
 				}
-				defer bridgeSup.Stop()
+			} else {
+				logger.Info("尚未配置和目账号，插件按需启动（导入设备时自动拉起）")
 			}
+			watchCtx, stopWatch := context.WithCancel(context.Background())
+			defer stopWatch()
+			go mgr.Watch(watchCtx, time.Duration(cfg.AndmuBridgeWatchSeconds)*time.Second)
+			defer mgr.Stop()
 		}
 	}
 
@@ -193,8 +173,9 @@ func main() {
 	// HTTP 服务
 	api.SetStaticFS(web.FS)
 	apiServer := api.New(cfg, st, km, client, logger)
-	if bridgeSup != nil {
-		apiServer.SetBridge(bridgeSup, rebuildBridge)
+	if bridgeMgr != nil {
+		apiServer.SetBridge(bridgeMgr.Supervisor(), bridgeMgr.Ensure)
+		apiServer.SetBridgeStatus(bridgeMgr.Status)
 	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,

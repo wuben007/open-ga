@@ -31,6 +31,8 @@ type Config struct {
 	AndmuBridgeProfile    string `json:"andmu_bridge_profile"`
 	AndmuBridgeEdgeBin    string `json:"andmu_bridge_edge_bin"`
 	AndmuBridgeMaxStreams int    `json:"andmu_bridge_max_streams"`
+	// AndmuBridgeWatchSeconds 插件巡检间隔（秒），0 表示用默认 30 秒。
+	AndmuBridgeWatchSeconds int `json:"andmu_bridge_watch_seconds"`
 }
 
 // Default 返回默认配置。Windows 用 ProgramData，Linux 用 /var/lib/rg。
@@ -58,6 +60,8 @@ func Default() *Config {
 		AndmuBridgeProfile:    "",
 		AndmuBridgeEdgeBin:    "",
 		AndmuBridgeMaxStreams: 8,
+
+		AndmuBridgeWatchSeconds: 30,
 	}
 }
 
@@ -107,6 +111,11 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("RG_ANDMU_BRIDGE_MAX_STREAMS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			c.AndmuBridgeMaxStreams = n
+		}
+	}
+	if v := os.Getenv("RG_ANDMU_BRIDGE_WATCH_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.AndmuBridgeWatchSeconds = n
 		}
 	}
 	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {

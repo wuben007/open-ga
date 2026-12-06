@@ -16,6 +16,11 @@ async function api(path, opts = {}) {
   const res = await fetch(path, opts);
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('json') ? await res.json() : await res.text();
+  if (res.status === 401) {
+    // 会话只存在内存里，rg 重启后旧 token 就失效了，这里退回登录页而不是弹一堆报错
+    lock();
+    throw new Error('登录已过期，请重新登录');
+  }
   if (!res.ok) throw new Error(data.error || data.message || ('HTTP ' + res.status));
   return data;
 }

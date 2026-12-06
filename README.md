@@ -20,7 +20,7 @@
 
 ### Windows（解压即用，无需安装任何东西）
 
-1. 下载 Release 中的 `rg-<ver>-windows-amd64.zip`（或 `-full`），解压到任意目录
+1. 下载 Release 中的 `rg-<ver>-windows-amd64.zip`，解压到任意目录
 2. 双击 `start-rg.bat`，自动打开 `http://localhost:8080`
 3. 首次登录：设置管理员账号 → 设置凭据主密码（**务必记住，丢失不可恢复**）
 
@@ -37,6 +37,15 @@
 包内已含 `rg.exe`（go2rtc 已编译进去）、`runtime/node.exe`（Node 运行时）、
 `bridge/andmu-bridge`、启动脚本与许可文件。**不需要另外安装 Node.js，也不需要配置环境变量。**
 
+和目插件（andmu-bridge）的启动与巡检：
+
+- **按需启动**：只有配置了和目账号（存在启用的 cmcc-v1 流）才会拉起插件；没配账号时不占内存、不弹浏览器。
+- **巡检自愈**：每 30 秒检查一次，进程不在或健康检查失败就自动重新拉起，间隔可用 `RG_ANDMU_BRIDGE_WATCH_SECONDS` 调整。
+- **连续失败会退避**：插件起不来（账号错、profile 被占）时按 2/4/8/16 分钟递增重试，不会每 30 秒弹一次浏览器窗口。
+- **凭据库锁定时不重启**：重启也拿不到摄像头密码，等你在 Web 界面解锁后巡检自动恢复。
+- **随 RG 退出**：插件进程绑定在 RG 的 Job Object 上，RG 正常退出或被强杀都会连带结束，不会留下占着 1985 端口和浏览器 profile 的孤儿进程。
+- 插件状态（是否配置账号、重启次数、上次错误）可在「和目接入」页的 `/api/andmu/status` 看到。
+
 排障日志（都在数据目录 `%ProgramData%\rg` 下）：
 
 | 文件 | 内容 |
@@ -45,15 +54,14 @@
 | `andmu-bridge.log` | 和目桥接子进程的原始输出，接入报错先看这里 |
 | `go2rtc.log` | go2rtc 自身日志（监听失败、流状态） |
 
-两个包的区别：
+关于浏览器：
 
-| 包 | 体积 | 浏览器来源 | 适用 |
-|---|---|---|---|
-| `rg-<ver>-windows-amd64.zip` | ~35 MB | 系统自带 Edge / Chrome | 绝大多数 Win10/11（Edge 是系统组件） |
-| `rg-<ver>-windows-amd64-full.zip` | ~190 MB | 包内自带 Chromium | 精简系统、离线机器、不确定有没有 Edge |
+- 发布包**不再内置 Chromium**（省掉约 200 MB）。取流时按「包内 `chromium/` > 系统 Edge > Chrome」查找。
+- Win10/11 自带 Edge，正常情况下不需要安装任何东西。
+- 系统被精简掉 Edge 的机器，把任意 Chromium 内核浏览器解压到包内 `chromium/` 目录即可（`chrome.exe` 直接在 `chromium/` 下）。
 
-> 和目 CMCC-V1 依赖浏览器的 WebCodecs 做 H.264 编码，所以必须有一个 Chromium 内核浏览器；
-> `-full` 包把它一起带上，真正做到零依赖。
+> 和目 CMCC-V1 的码流是私有 P2P + H.265，没有 RTSP/HLS/FLV/WebRTC 地址，也没有可直接下载的流地址。
+> 必须由浏览器里的播放器（wasm 解 H.265 + WebCodecs 编 H.264）转出标准流，这一步无法用 HTTP 请求替代。
 
 ### Linux（Docker）
 

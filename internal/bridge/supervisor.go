@@ -92,6 +92,9 @@ func (s *Supervisor) Start() error {
 	}
 	s.cmd = cmd
 	s.stopping = false
+	// 加入 Job Object：rg 被强杀时 Windows 会连带结束插件，不留孤儿进程占着端口
+	assignToJob(cmd)
+	s.logf("andmu-bridge 子进程已拉起 pid=%d", cmd.Process.Pid)
 	go func() {
 		err := cmd.Wait()
 		s.mu.Lock()
@@ -99,7 +102,7 @@ func (s *Supervisor) Start() error {
 		s.cmd = nil
 		s.mu.Unlock()
 		if err != nil && !stopping {
-			s.logf("andmu-bridge 进程退出: %v", err)
+			s.logf("andmu-bridge 进程退出: %v（端口 %d 被占用或浏览器 profile 被锁时会这样，详见 andmu-bridge.log）", err, s.port)
 		}
 	}()
 	return nil
@@ -115,6 +118,23 @@ func (s *Supervisor) Stop() error {
 	err := terminateProcess(s.cmd)
 	s.cmd = nil
 	return err
+}
+
+// WaitPortFree 等待监听端口真正释放。旧进程刚被 kill 时端口可能仍被占用，
+// 立刻拉起新进程会 bind 失败并瞬间退出，日志里只剩一句 "exit status"。
+func (s *Supervisor) WaitPortFree(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.port))
+		if err == nil {
+			_ = ln.Close()
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
 }
 
 func (s *Supervisor) Running() bool {

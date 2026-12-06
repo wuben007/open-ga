@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"rg/internal/backup"
@@ -32,14 +33,16 @@ var Version = "dev"
 
 // Server 管理面 HTTP 服务。
 type Server struct {
-	cfg      *config.Config
-	store    *store.Store
-	km       *crypto.Manager
-	backups  *backup.Service
-	client   *go2rtc.Client
-	bridge   *bridge.Supervisor
-	logger   *slog.Logger
-	sessions map[string]time.Time // token -> 过期时间
+	cfg          *config.Config
+	store        *store.Store
+	km           *crypto.Manager
+	bridgeStatus func() map[string]any
+	backups      *backup.Service
+	client       *go2rtc.Client
+	bridge       *bridge.Supervisor
+	logger       *slog.Logger
+	sessions     map[string]time.Time // token -> 过期时间
+	sessMu       sync.Mutex
 
 	// 由 main 注入，用于在新增 cmcc-v1 流后重建并重启 bridge
 	rebuildBridge func() error
@@ -57,6 +60,9 @@ func (s *Server) SetBridge(bs *bridge.Supervisor, rebuild func() error) {
 	s.bridge = bs
 	s.rebuildBridge = rebuild
 }
+
+// SetBridgeStatus 注入插件巡检状态（重启次数、上次错误等），用于 /api/andmu/status。
+func (s *Server) SetBridgeStatus(fn func() map[string]any) { s.bridgeStatus = fn }
 
 // Handler 返回根 handler。
 func (s *Server) Handler() http.Handler {
@@ -92,12 +98,12 @@ func (s *Server) Handler() http.Handler {
 	// 前端静态资源
 	mux.HandleFunc("/", s.handleStatic)
 
-	return withCORS(withAuth(mux))
+	return withCORS(s.withAuth(mux))
 }
 
 // ---- 鉴权中间件 ----
 
-func withAuth(next http.Handler) http.Handler {
+func (s *Server) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		// 白名单：登录、健康检查、前端静态资源
@@ -109,13 +115,32 @@ func withAuth(next http.Handler) http.Handler {
 		if token == "" {
 			token = r.URL.Query().Get("token")
 		}
-		// 简化实现：token 为 sha256(username:timestamp:secret) 的会话标识
-		if token == "" || len(token) < 16 {
+		// 必须是登录时下发的会话 token，且未过期。早先只校验长度，
+		// 导致任意 16 位字符串都能读走解密后的摄像头密码。
+		if !s.validSession(token) {
 			writeError(w, http.StatusUnauthorized, "未登录")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// validSession 校验 token 是否为有效会话，顺手清掉过期项。
+func (s *Server) validSession(token string) bool {
+	if token == "" {
+		return false
+	}
+	s.sessMu.Lock()
+	defer s.sessMu.Unlock()
+	exp, ok := s.sessions[token]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(s.sessions, token)
+		return false
+	}
+	return true
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -183,7 +208,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	b := make([]byte, 24)
 	rand.Read(b)
 	token := hex.EncodeToString(b)
+	s.sessMu.Lock()
 	s.sessions[token] = time.Now().Add(24 * time.Hour)
+	s.sessMu.Unlock()
 	writeJSON(w, 200, map[string]any{"token": token, "username": req.Username})
 }
 
@@ -358,15 +385,13 @@ func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
 		source = fmt.Sprintf("hls://http://127.0.0.1:%d/hls/%s/index.m3u8",
 			s.cfg.AndmuBridgePort, bridge.SafeKey(mac))
 	}
-	st := &model.Stream{
-		Name: req.Name, PluginType: req.PluginType, SourceTemplate: source,
-		Enabled: true, GroupID: req.GroupID, Transcode: req.Transcode,
+	// 先把凭据加密好再落库：否则凭据库锁定时会留下一条没有密码的流，
+	// 插件按「有 mac 无账号」的配置去采集，用户只看到一个起不来的摄像头。
+	type encField struct {
+		key, ct, iv string
+		ver         int
 	}
-	if err := s.store.CreateStream(st); err != nil {
-		writeError(w, 400, err.Error())
-		return
-	}
-	// 加密存储凭据（排除 url/cmd 等非凭据字段）
+	var encs []encField
 	for k, v := range req.Fields {
 		if k == "url" || k == "cmd" {
 			continue
@@ -376,7 +401,19 @@ func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 423, err.Error())
 			return
 		}
-		if err := s.store.PutCredential(st.ID, k, ct, iv, ver); err != nil {
+		encs = append(encs, encField{key: k, ct: ct, iv: iv, ver: ver})
+	}
+	st := &model.Stream{
+		Name: req.Name, PluginType: req.PluginType, SourceTemplate: source,
+		Enabled: true, GroupID: req.GroupID, Transcode: req.Transcode,
+	}
+	if err := s.store.CreateStream(st); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
+	for _, e := range encs {
+		if err := s.store.PutCredential(st.ID, e.key, e.ct, e.iv, e.ver); err != nil {
+			_ = s.store.DeleteStream(st.Name)
 			writeError(w, 500, err.Error())
 			return
 		}
@@ -534,11 +571,22 @@ func (s *Server) handleAndmuStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	h, err := s.bridge.Health()
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"enabled": true, "running": s.bridge.Running(), "error": err.Error()})
+		out := map[string]any{"enabled": true, "running": s.bridge.Running(), "error": err.Error()}
+		if s.bridgeStatus != nil {
+			for k, v := range s.bridgeStatus() {
+				out[k] = v
+			}
+		}
+		writeJSON(w, 200, out)
 		return
 	}
 	h["enabled"] = true
 	h["running"] = s.bridge.Running()
+	if s.bridgeStatus != nil {
+		for k, v := range s.bridgeStatus() {
+			h[k] = v
+		}
+	}
 	writeJSON(w, 200, h)
 }
 

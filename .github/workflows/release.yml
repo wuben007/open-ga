@@ -56,29 +56,7 @@ jobs:
           cp "node-${NODE_VERSION}-win-${NARCH}/node.exe" dist/runtime/
           ls -lh dist/runtime/node.exe
 
-      - name: 解析 Chrome for Testing 版本
-        id: cft
-        if: matrix.arch == 'amd64'
-        run: |
-          V=$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json | jq -r '.channels.Stable.version')
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-
-      - name: 缓存 Chromium
-        id: cftcache
-        if: matrix.arch == 'amd64'
-        uses: actions/cache@v5
-        with:
-          path: chrome-win64.zip
-          key: cft-${{ steps.cft.outputs.version }}-win64
-
-      - name: 下载 Chromium（零依赖包用）
-        if: matrix.arch == 'amd64' && steps.cftcache.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL -o chrome-win64.zip \
-            "https://storage.googleapis.com/chrome-for-testing-public/${{ steps.cft.outputs.version }}/win64/chrome-win64.zip"
-          ls -lh chrome-win64.zip
-
-      - name: 打包（标准包：内置 Node，用系统 Edge/Chrome）
+      - name: 打包（内置 Node 运行时，浏览器用系统 Edge/Chrome）
         run: |
           NAME="rg-${VERSION}-windows-${{ matrix.arch }}"
           mkdir -p "dist/$NAME"
@@ -90,17 +68,6 @@ jobs:
           cp -r bridge/andmu-bridge "dist/$NAME/bridge/"
           rm -rf "dist/$NAME/bridge/andmu-bridge/hls"
           (cd dist && zip -qr "$NAME.zip" "$NAME" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
-
-      - name: 打包（零依赖包：再内置 Chromium）
-        if: matrix.arch == 'amd64'
-        run: |
-          NAME="rg-${VERSION}-windows-${{ matrix.arch }}-full"
-          cp -r "dist/rg-${VERSION}-windows-${{ matrix.arch }}" "dist/$NAME"
-          mkdir -p "dist/$NAME/chromium"
-          unzip -q chrome-win64.zip -d /tmp/cft
-          cp -r /tmp/cft/chrome-win64/. "dist/$NAME/chromium/"
-          (cd dist && zip -qr "$NAME.zip" "$NAME" && sha256sum "$NAME.zip" > "$NAME.zip.sha256")
-          rm -rf "dist/$NAME"
 
       - name: 清理中间产物
         run: |
