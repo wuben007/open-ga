@@ -37,6 +37,7 @@ type Config struct {
 	EdgeBin     string         `json:"edge_bin,omitempty"`
 	HlsDir      string         `json:"hls_dir"`
 	MaxStreams  int            `json:"max_streams"`
+	Headless    bool           `json:"headless,omitempty"`
 	Account     string         `json:"account,omitempty"`
 	Password    string         `json:"password,omitempty"`
 	Streams     []StreamConfig `json:"streams"`
@@ -235,6 +236,7 @@ func BuildConfig(cfg *config.Config, st *store.Store, km *crypto.Manager) (Confi
 		EdgeBin:     ResolveBrowser(cfg.AndmuBridgeEdgeBin),
 		HlsDir:      filepath.Join(cfg.DataDir, "hls"),
 		MaxStreams:  cfg.AndmuBridgeMaxStreams,
+		Headless:    cfg.AndmuBridgeHeadless,
 	}
 	if out.UserDataDir == "" {
 		out.UserDataDir = DefaultProfile(cfg.DataDir)

@@ -59,6 +59,8 @@
 - 发布包**不再内置 Chromium**（省掉约 200 MB）。取流时按「包内 `chromium/` > 系统 Edge > Chrome」查找。
 - Win10/11 自带 Edge，正常情况下不需要安装任何东西。
 - 系统被精简掉 Edge 的机器，把任意 Chromium 内核浏览器解压到包内 `chromium/` 目录即可（`chrome.exe` 直接在 `chromium/` 下）。
+- 默认会弹出一个 Edge 窗口（独立 profile，不碰你自己的 Edge 账号与标签页）。不想看到窗口就把
+  `config.json` 里的 `andmu_bridge_headless` 设为 `true`，见[无头模式](#无头模式不弹浏览器窗口)。
 
 > 和目 CMCC-V1 的码流是私有 P2P + H.265，没有 RTSP/HLS/FLV/WebRTC 地址，也没有可直接下载的流地址。
 > 必须由浏览器里的播放器（wasm 解 H.265 + WebCodecs 编 H.264）转出标准流，这一步无法用 HTTP 请求替代。
@@ -146,23 +148,74 @@ curl -X POST http://localhost:8080/api/andmu/import \
 
 ## 配置
 
+### 配置文件（推荐）
+
+首次启动会在数据目录自动生成 `config.json`，**改文件重启即可生效，不必记环境变量**：
+
+```
+%ProgramData%\rg\config.json      # Windows
+/var/lib/rg/config.json           # Linux（容器内是 /data/config.json）
+```
+
+生成的内容就是全部可配置项，含默认值：
+
+```json
+{
+  "listen": "0.0.0.0:8080",
+  "data_dir": "C:\\ProgramData\\rg",
+  "rtsp_port": 8554,
+  "rtsp_bind": "127.0.0.1",
+  "always_on": true,
+  "sample_every": 30,
+  "log_level": "info",
+  "andmu_bridge_enabled": true,
+  "andmu_bridge_node": "node",
+  "andmu_bridge_script": "",
+  "andmu_bridge_port": 1985,
+  "andmu_bridge_profile": "",
+  "andmu_bridge_edge_bin": "",
+  "andmu_bridge_max_streams": 8,
+  "andmu_bridge_headless": false,
+  "andmu_bridge_watch_seconds": 30
+}
+```
+
+优先级：**环境变量 > `config.json` > 内置默认值**。用 `RG_CONFIG` 可以指定别的配置文件路径。
+
+### 无头模式（不弹浏览器窗口）
+
+把 `andmu_bridge_headless` 设为 `true`，取流时浏览器在后台运行，不出现窗口：
+
+```json
+"andmu_bridge_headless": true
+```
+
+> 首次登录和目时如果遇到**图形验证码**，需要临时改回 `false` 手动过一次验证（登录态会存进
+> profile，之后可以再打开无头模式）。Docker 镜像默认就是无头（容器里没有桌面）。
+
+### 环境变量
+
+环境变量仍然全部可用，主要用于 Docker 与临时覆盖：
+
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `RG_LISTEN` | `0.0.0.0:8080` | 管理面监听 |
 | `RG_DATA_DIR` | `%ProgramData%\rg` / `/var/lib/rg` | 数据目录 |
 | ~~`RG_GO2RTC_API`~~ | 已废弃 | go2rtc 已内嵌，进程内直连（保留仅为兼容旧配置） |
 | ~~`RG_GO2RTC_BIN`~~ | 已废弃 | go2rtc 已编译进 exe，无需外部二进制 |
-| `RG_CONFIG` | 空 | JSON 配置文件路径 |
-| `RG_MASTER_PASSPHRASE` | 空 | 启动时用该主密码解锁凭据库（Linux/Docker 自动解锁用） |
+| `RG_CONFIG` | 空 | 指定 JSON 配置文件路径，留空则用数据目录下的 `config.json` |
+| `RG_MASTER_PASSPHRASE` | 空 | 启动时用该主密码解锁凭据库（Linux/Docker 自动解锁用）。**只支持环境变量，不写进配置文件**，避免主密码明文落盘 |
 | `RG_RTSP_PORT` | `8554` | RTSP 输出端口 |
 | `RG_RTSP_BIND` | `127.0.0.1` | RTSP/WebRTC 监听地址；需供外部平台拉流时设为 `0.0.0.0` |
-| `RG_ANDMU_BRIDGE_ENABLED` | `false` | 启用和目 bridge |
+| `RG_ANDMU_BRIDGE_ENABLED` | `true` | 启用和目 bridge |
 | `RG_ANDMU_BRIDGE_PORT` | `1985` | bridge HTTP/HLS 端口 |
 | `RG_ANDMU_BRIDGE_NODE` | 包内 `runtime/node.exe` | Node 运行时；留空时按「包内 > PATH」顺序查找 |
 | `RG_ANDMU_BRIDGE_SCRIPT` | exe 同目录 `bridge/andmu-bridge/index.js` | bridge 脚本路径 |
 | `RG_ANDMU_BRIDGE_PROFILE` | 数据目录下 `edge-bridge-profile` | 浏览器 profile |
 | `RG_ANDMU_BRIDGE_EDGE_BIN` | 自动查找 | 浏览器路径；顺序为 包内 `chromium/` > 系统 Edge > Chrome |
 | `RG_ANDMU_BRIDGE_MAX_STREAMS` | `8` | 最大并发采集路数 |
+| `RG_ANDMU_BRIDGE_HEADLESS` | `false` | 无头模式，不弹浏览器窗口 |
+| `RG_ANDMU_BRIDGE_WATCH_SECONDS` | `30` | 插件巡检间隔（秒） |
 
 ## 项目结构
 

@@ -31,16 +31,30 @@ type Config struct {
 	AndmuBridgeProfile    string `json:"andmu_bridge_profile"`
 	AndmuBridgeEdgeBin    string `json:"andmu_bridge_edge_bin"`
 	AndmuBridgeMaxStreams int    `json:"andmu_bridge_max_streams"`
+	// AndmuBridgeHeadless 为 true 时不弹浏览器窗口（取流仍在后台进行）。
+	// 首次登录若遇到图形验证码，需要临时关掉才能人工过验证。
+	AndmuBridgeHeadless bool `json:"andmu_bridge_headless"`
 	// AndmuBridgeWatchSeconds 插件巡检间隔（秒），0 表示用默认 30 秒。
 	AndmuBridgeWatchSeconds int `json:"andmu_bridge_watch_seconds"`
 }
 
+// DefaultDataDir 返回数据目录：环境变量优先，Windows 用 ProgramData，Linux 用 /var/lib/rg。
+func DefaultDataDir() string {
+	if v := os.Getenv("RG_DATA_DIR"); v != "" {
+		return v
+	}
+	if os.PathSeparator == '\\' {
+		return filepath.Join(os.Getenv("ProgramData"), "rg")
+	}
+	return "/var/lib/rg"
+}
+
+// DefaultPath 返回默认配置文件路径（数据目录下的 config.json）。
+func DefaultPath(dataDir string) string { return filepath.Join(dataDir, "config.json") }
+
 // Default 返回默认配置。Windows 用 ProgramData，Linux 用 /var/lib/rg。
 func Default() *Config {
-	dataDir := "/var/lib/rg"
-	if os.PathSeparator == '\\' {
-		dataDir = filepath.Join(os.Getenv("ProgramData"), "rg")
-	}
+	dataDir := DefaultDataDir()
 	return &Config{
 		Listen:      "0.0.0.0:8080",
 		DataDir:     dataDir,
@@ -98,6 +112,9 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("RG_ANDMU_BRIDGE_ENABLED"); v != "" {
 		c.AndmuBridgeEnabled = v == "1" || strings.EqualFold(v, "true")
 	}
+	if v := os.Getenv("RG_ANDMU_BRIDGE_HEADLESS"); v != "" {
+		c.AndmuBridgeHeadless = v == "1" || strings.EqualFold(v, "true")
+	}
 	if v := os.Getenv("RG_RTSP_PORT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			c.RTSPPort = n
@@ -126,3 +143,20 @@ func Load(path string) (*Config, error) {
 
 // DBPath 返回 SQLite 文件路径。
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "rg.db") }
+
+// Save 把当前配置写成 JSON 文件（原子写入）。首次启动时会自动生成一份，
+// 之后用户直接改这个文件即可，不必再记环境变量。
+func (c *Config) Save(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

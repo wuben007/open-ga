@@ -44,13 +44,28 @@ func main() {
 	logger.Info("RG 取流网关", "version", version)
 	api.Version = version
 
+	// 配置来源：RG_CONFIG 指定 > 数据目录下的 config.json。首次启动会自动生成一份，
+	// 用户直接改文件即可，不必再记环境变量（环境变量仍然优先生效）。
 	cfgPath := os.Getenv("RG_CONFIG")
+	explicit := cfgPath != ""
+	if !explicit {
+		cfgPath = config.DefaultPath(config.DefaultDataDir())
+	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		logger.Error("加载配置失败", "err", err)
 		os.Exit(1)
 	}
-	logger.Info("RG 启动", "listen", cfg.Listen, "data_dir", cfg.DataDir)
+	if !explicit {
+		if _, statErr := os.Stat(cfgPath); os.IsNotExist(statErr) {
+			if err := cfg.Save(cfgPath); err != nil {
+				logger.Warn("生成配置文件失败", "path", cfgPath, "err", err)
+			} else {
+				logger.Info("已生成配置文件，可直接编辑后重启生效", "path", cfgPath)
+			}
+		}
+	}
+	logger.Info("RG 启动", "listen", cfg.Listen, "data_dir", cfg.DataDir, "config", cfgPath)
 
 	// 控制台 + 文件双写：用户报障时可直接取 <data_dir>/rg.log，不必靠肉眼抄窗口
 	logPath := filepath.Join(cfg.DataDir, "rg.log")
