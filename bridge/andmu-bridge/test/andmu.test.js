@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { signBody, normalizeDevice, decryptStoredPassword } = require('../lib/andmu');
-const { TSMuxer, crc32, encodePTS } = require('../lib/tsmux');
+const { TSMuxer, crc32, encodePTS, parseASC, adtsHeader, VIDEO_PID, AUDIO_PID, PMT_PID } = require('../lib/tsmux');
 const { HLSWriter, safeKey } = require('../lib/hls');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -73,8 +73,8 @@ test('PSI 包带 pointer_field，且 section_length 与实际长度一致', () =
   const pmt = out.subarray(188, 376);
   assert.equal(pmt[4], 0x00, 'PMT 负载首字节必须是 pointer_field');
   assert.equal(pmt[5], 0x02, 'table_id 应为 0x02');
-  assert.equal(((pmt[6] & 0x0f) << 8) | pmt[7], 18, 'PMT section_length');
-  const pmtSection = pmt.subarray(5, 5 + 3 + 18);
+  assert.equal(((pmt[6] & 0x0f) << 8) | pmt[7], 23, 'PMT section_length（含音视频两路 ES）');
+  const pmtSection = pmt.subarray(5, 5 + 3 + 23);
   assert.equal(crc32(pmtSection), 0, 'PMT CRC 应自洽');
 });
 
@@ -176,4 +176,108 @@ test('PES 头 PTS 标志位置位（byte7 bit7），demuxer 才能读到 PTS', (
     }
   }
   assert.ok(found, '应找到视频 PES 包');
+});
+
+// ============ 音频（AAC）相关回归 ============
+
+test('parseASC 正确解析 0x11 0x90 = AAC LC / 48kHz / 2ch', () => {
+  const asc = parseASC(Buffer.from([0x11, 0x90]));
+  assert.equal(asc.profile, 1, 'AAC LC profile = 1');
+  assert.equal(asc.srIndex, 3, '48000Hz 对应 index 3');
+  assert.equal(asc.channels, 2, '立体声');
+  // 缺失 desc 时用默认值，不应崩
+  assert.deepEqual(parseASC(null), { profile: 1, srIndex: 3, channels: 2 });
+});
+
+test('ADTS 头同步字与 frameLength 正确', () => {
+  const asc = parseASC(Buffer.from([0x11, 0x90]));
+  const aacLen = 200;
+  const h = adtsHeader(7 + aacLen, asc);
+  assert.equal(h.length, 7);
+  assert.equal(h[0], 0xff, 'syncword 高字节');
+  assert.equal(h[1] & 0xf0, 0xf0, 'syncword 低 4 位');
+  // frameLength 含 7 字节头，共 207
+  const frameLen = ((h[3] & 0x03) << 11) | (h[4] << 3) | ((h[5] >> 5) & 0x07);
+  assert.equal(frameLen, 207);
+  assert.equal((h[2] >> 2) & 0x0f, 3, 'sampling freq index');
+});
+
+test('PMT 同时声明 H.264 视频与 AAC 音频两路 ES', () => {
+  const out = new TSMuxer().mux([
+    { data: Buffer.from([0, 0, 0, 1, 0x65, 1]), pts: 0, key: true, type: 'v' },
+    { data: Buffer.from([0xde, 0xad, 0xbe, 0xef]), pts: 0.02, type: 'a',
+      desc: Buffer.from([0x11, 0x90]) }
+  ]);
+  const pmt = out.subarray(188, 376);
+  assert.equal(pmt[4], 0x00, 'pointer_field');
+  assert.equal(pmt[5], 0x02, 'table_id');
+  assert.equal(((pmt[6] & 0x0f) << 8) | pmt[7], 23, 'PMT section_length = 22 + 4 - 3');
+  // 段尾 CRC 自洽
+  assert.equal(crc32(pmt.subarray(5, 5 + 3 + 23)), 0, 'PMT CRC 应自洽');
+  // 两路 ES：TS 包前 5 字节是头+pointer_field，section 从 pmt[5] 起。
+  // 视频 ES 在 section[12..16] → pmt[17..21]；音频 ES 在 section[17..21] → pmt[22..26]
+  assert.equal(pmt[17], 0x1b, '视频 stream_type');
+  assert.equal(((pmt[18] & 0x1f) << 8) | pmt[19], VIDEO_PID);
+  assert.equal(pmt[22], 0x0f, '音频 stream_type');
+  assert.equal(((pmt[23] & 0x1f) << 8) | pmt[24], AUDIO_PID);
+});
+
+test('音视频按 PTS 交错输出，音频 PES 带 ADTS 头', () => {
+  const asc = Buffer.from([0x11, 0x90]);
+  const out = new TSMuxer().mux([
+    { data: Buffer.from([0, 0, 0, 1, 0x65, 1]), pts: 1.0, key: true, type: 'v' },
+    { data: Buffer.from([0xaa, 0xbb]), pts: 0.98, type: 'a', desc: asc },
+    { data: Buffer.from([0, 0, 0, 1, 0x65, 2]), pts: 1.08, key: false, type: 'v' },
+    { data: Buffer.from([0xcc, 0xdd]), pts: 1.05, type: 'a' }
+  ]);
+  assert.equal(out.length % 188, 0, 'TS 包 188 对齐');
+  // 收集各 PID 包及其中的 PUSI（PES 起始）
+  const pids = [];
+  for (let o = 0; o < out.length; o += 188) {
+    const pid = ((out[o + 1] & 0x1f) << 8) | out[o + 2];
+    pids.push(pid);
+  }
+  assert.ok(pids.includes(PMT_PID));
+  assert.ok(pids.includes(VIDEO_PID), '应有视频包');
+  assert.ok(pids.includes(AUDIO_PID), '应有音频包');
+  // 第一个音频 PUSI 包里应能找到 ADTS syncword (FF F1)
+  let foundAdts = false;
+  for (let o = 0; o < out.length; o += 188) {
+    const pid = ((out[o + 1] & 0x1f) << 8) | out[o + 2];
+    if (pid !== AUDIO_PID || !(out[o + 1] & 0x40)) continue;
+    const idx = out.indexOf(Buffer.from([0xff, 0xf1]), o);
+    if (idx > o && idx < o + 188) { foundAdts = true; break; }
+  }
+  assert.ok(foundAdts, '音频 PES 内应带 ADTS 同步字');
+});
+
+test('HLSWriter pushAudio 与视频混写，计数与分片正常', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-hls-audio-'));
+  try {
+    const w = new HLSWriter(dir, 'cam-audio', 1, 3);
+    const vid = Buffer.from([0, 0, 0, 1, 0x65, 1, 2, 3]);
+    const aud = Buffer.from([0xaa, 0xbb, 0xcc]);
+    const desc = Buffer.from([0x11, 0x90]);
+    for (let i = 0; i < 14; i++) {
+      w.push({ data: vid, pts: i * 0.083, key: i % 3 === 0 });
+      for (let k = 0; k < 4; k++) {
+        w.pushAudio({ data: aud, pts: i * 0.083 + k * 0.021, dur: 0.021, desc: k === 0 ? desc : null });
+      }
+    }
+    assert.equal(w.audioFrames, 56, '音频帧计数');
+    assert.ok(w.sequence >= 1, '至少产生一个分片');
+    const seg = fs.readFileSync(path.join(w.dir, 'seg-000000.ts'));
+    assert.equal(seg.length % 188, 0);
+    // 分片内同时有视频 PID 与音频 PID
+    let hasV = false, hasA = false;
+    for (let o = 0; o < seg.length; o += 188) {
+      const pid = ((seg[o + 1] & 0x1f) << 8) | seg[o + 2];
+      if (pid === VIDEO_PID) hasV = true;
+      if (pid === AUDIO_PID) hasA = true;
+    }
+    assert.ok(hasV, '分片含视频');
+    assert.ok(hasA, '分片含音频');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

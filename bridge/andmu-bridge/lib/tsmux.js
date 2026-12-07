@@ -1,9 +1,10 @@
 'use strict';
 
-// 极简 MPEG-TS muxer：把 WebCodecs 输出的 Annex-B H.264 打包成 TS 段，
-// 供 go2rtc 的 hls:// 输入源直接读取。无第三方依赖。
+// 极简 MPEG-TS muxer：把 WebCodecs 输出的 Annex-B H.264 + raw AAC 打包成 TS 段，
+// 供 go2rtc 的 HLS 读取器直接读取。无第三方依赖。
 
 const VIDEO_PID = 0x100;
+const AUDIO_PID = 0x101;
 const PMT_PID = 0x1000;
 
 // MPEG-2 PSI 用的是非反射 CRC-32：poly 0x04C11DB7，初值 0xFFFFFFFF，末尾不做异或。
@@ -32,8 +33,6 @@ function psiPacket(pid, section, continuity) {
   return tsPacket(pid, true, payload, continuity, null);
 }
 
-// section_length 统计的是「长度字段之后直到 CRC 结尾」的字节数（含 4 字节 CRC），
-// 所以这里必须让 缓冲长度 + 4 - 3 与声明值严格一致，否则解复用器会越界读。
 function patPacket(continuity) {
   const section = Buffer.alloc(12);        // table_id..program loop，不含 CRC
   section[0] = 0x00;                       // table_id
@@ -50,21 +49,30 @@ function patPacket(continuity) {
   return psiPacket(0x00, Buffer.concat([section, tail]), continuity);
 }
 
+// PMT 现在包含两路 ES：H.264 视频（0x1b, PID 0x100）+ AAC ADTS 音频（0x0f, PID 0x101）。
+// section 共 22 字节：3(固定头) + 7(program/version/PCR/prog_info) + 5(视频ES) + 5(音频ES)。
+// section_length 从 byte3 算到末尾含 4 字节 CRC = (22-3)+4 = 23。
 function pmtPacket(continuity) {
-  const section = Buffer.alloc(17);        // 不含 CRC
+  const section = Buffer.alloc(22);        // 不含 CRC
   section[0] = 0x02;
   section[1] = 0xb0;
-  section[2] = 0x12;                       // section_length = 17 + 4 - 3 = 18
+  section[2] = 0x17;                       // section_length = (22 - 3) + 4 = 23
   section[3] = 0x00; section[4] = 0x01;    // program_number
   section[5] = 0xc1;
   section[6] = 0; section[7] = 0;
-  section[8] = 0xe0 | (VIDEO_PID >> 8);    // PCR_PID
+  section[8] = 0xe0 | (VIDEO_PID >> 8);    // PCR_PID = video
   section[9] = VIDEO_PID & 0xff;
   section[10] = 0xf0; section[11] = 0x00;  // program_info_length
-  section[12] = 0x1b;                      // H.264
-  section[13] = 0xe0 | (VIDEO_PID >> 8);   // elementary_PID
+  // ES1: H.264 视频
+  section[12] = 0x1b;
+  section[13] = 0xe0 | (VIDEO_PID >> 8);
   section[14] = VIDEO_PID & 0xff;
   section[15] = 0xf0; section[16] = 0x00;  // ES_info_length
+  // ES2: AAC ADTS 音频
+  section[17] = 0x0f;
+  section[18] = 0xe0 | (AUDIO_PID >> 8);
+  section[19] = AUDIO_PID & 0xff;
+  section[20] = 0xf0; section[21] = 0x00;  // ES_info_length
   const tail = Buffer.alloc(4);
   tail.writeUInt32BE(crc32(section), 0);
   return psiPacket(PMT_PID, Buffer.concat([section, tail]), continuity);
@@ -88,34 +96,61 @@ function encodePTS(seconds) {
   ]);
 }
 
-function pesPacket(annexb, ptsSeconds) {
+// PES 头：视频 stream_id=0xe0，音频 stream_id=0xc0。flags2=0x80 表示 PTS only。
+function pesPacket(payload, ptsSeconds, streamId) {
   const pts = encodePTS(ptsSeconds);
-  // PES 头：00 00 01 | stream_id | packet_length(2) | flags1 | flags2 | header_data_length | PTS(5)
-  // header_data_length 只统计 PTS 本身（5 字节），不含 flags 三兄弟。
   const headerLen = 3 + pts.length;                 // flags1 + flags2 + header_data_length + PTS = 8
   const pes = Buffer.alloc(9 + pts.length);         // 14 字节定长头
   pes[0] = 0; pes[1] = 0; pes[2] = 1;
-  pes[3] = 0xe0;                                   // video stream
-  const len = headerLen + annexb.length;           // 长度字段之后到结尾的字节数
-  if (len > 0xffff) {                              // 视频允许 0 表示不定长
+  pes[3] = streamId;
+  const len = headerLen + payload.length;           // 长度字段之后到结尾的字节数
+  if (len > 0xffff) {
     pes[4] = 0; pes[5] = 0;
   } else {
     pes[4] = (len >> 8) & 0xff;
     pes[5] = len & 0xff;
   }
-  // PES 头两个标志字节：byte6 高 2 位必须是 marker '10'；
-  // PTS_DTS_flags 在 byte7 的 bit7..6（01=DTS only, 10=PTS only, 11=both）。
-  // 曾把 0x80 误写到 byte6、byte7 留 0，导致 PTS 标志位=0，
-  // go2rtc demuxer 读到 ptsi=0 把 PTS 当 0 → RTP 时间戳全 0 → VLC 卡顿。
-  pes[6] = 0x80;                                   // marker bits '10'
-  pes[7] = 0x80;                                   // PTS_DTS_flags = '10' (PTS only)
-  pes[8] = pts.length;                             // header_data_length = 5
+  // byte6 高 2 位必须是 marker '10'；PTS_DTS_flags 在 byte7 的 bit7..6（10=PTS only）
+  pes[6] = 0x80;
+  pes[7] = 0x80;
+  pes[8] = pts.length;                              // header_data_length = 5
   pts.copy(pes, 9);
-  return Buffer.concat([pes, annexb]);
+  return Buffer.concat([pes, payload]);
 }
 
-// pcrSeconds 为 null 表示该包不带 PCR。PCR 必须与 PTS 同一时基，
-// 早期版本用 Date.now() 导致时间轴错乱。
+// 从 AudioSpecificConfig 解析 ADTS 头所需参数。
+// 实测 0x11 0x90 = AAC LC(profile=1) / 48kHz(index=3) / 2ch。
+// ASC 位布局：5bit audioObjectType | 4bit samplingFrequencyIndex | 4bit channelConfiguration | ...
+function parseASC(desc) {
+  if (!desc || desc.length < 2) return { profile: 1, srIndex: 3, channels: 2 };
+  const b0 = desc[0], b1 = desc[1];
+  const aot = (b0 >> 3) & 0x1f;                     // audioObjectType
+  const srIndex = ((b0 & 0x07) << 1) | (b1 >> 7);  // samplingFrequencyIndex
+  const channels = (b1 >> 3) & 0x0f;                // channelConfiguration
+  // ADTS profile = audioObjectType - 1（AAC LC aot=2 → profile=1）
+  const profile = aot > 0 ? aot - 1 : 1;
+  return {
+    profile: Math.min(3, profile),
+    srIndex: srIndex < 12 ? srIndex : 3,
+    channels: channels >= 1 && channels <= 6 ? channels : 2
+  };
+}
+
+// WebCodecs 输出的是 raw AAC（无 ADTS 头），TS 里 stream_type=0x0f 要求每帧带
+// 7 字节 ADTS 头。frameLength 含头本身，13 位。
+function adtsHeader(frameLength, asc) {
+  const h = Buffer.alloc(7);
+  h[0] = 0xff;                                       // syncword 高 8 位
+  h[1] = 0xf1;                                       // syncword 低 4 位 + MPEG-4/Layer0/protection absent
+  h[2] = ((asc.profile & 0x03) << 6) | ((asc.srIndex & 0x0f) << 2) | ((asc.channels >> 2) & 0x01);
+  h[3] = ((asc.channels & 0x03) << 6) | ((frameLength >> 11) & 0x03);
+  h[4] = (frameLength >> 3) & 0xff;
+  h[5] = ((frameLength & 0x07) << 5) | 0x1f;         // buffer fullness 高 5 位
+  h[6] = 0xfc;                                       // buffer fullness 低 6 位 + 1 raw block
+  return h;
+}
+
+// pcrSeconds 为 null 表示该包不带 PCR。PCR 必须与 PTS 同一时基。
 function tsPacket(pid, start, payload, continuity, pcrSeconds) {
   const pkt = Buffer.alloc(188, 0xff);
   pkt[0] = 0x47;
@@ -152,7 +187,7 @@ function tsPacket(pid, start, payload, continuity, pcrSeconds) {
 }
 
 class TSMuxer {
-  constructor() { this.continuity = new Map(); }
+  constructor() { this.continuity = new Map(); this.asc = null; }
 
   nextCC(pid) {
     const v = ((this.continuity.get(pid) || 0) + 1) & 0x0f;
@@ -160,32 +195,59 @@ class TSMuxer {
     return v;
   }
 
-  // chunks: [{ data: Buffer(annexb), pts: seconds, key: boolean }]
+  // chunks: [
+  //   { data: Buffer(annexb), pts: seconds, key: boolean },             // 视频
+  //   { type:'a', data: Buffer(raw AAC), pts: seconds, dur: seconds,
+  //     desc: Buffer(AudioSpecificConfig) }                              // 音频
+  // ]
+  // 音视频按 PTS 交错输出；PCR 挂在第一个视频包上。
   mux(chunks) {
     if (!chunks.length) return Buffer.alloc(0);
+    // 记录首个音频 ASC（后续帧 desc 为空时复用）
+    for (const c of chunks) {
+      if (c.type === 'a' && c.desc && c.desc.length >= 2) this.asc = c.desc;
+    }
     // 每个分片都要自带 PAT/PMT，HLS 播放器可能从任意分片开始播
     const parts = [patPacket(this.nextCC(0x00)), pmtPacket(this.nextCC(PMT_PID))];
-    let first = true;
-    for (const c of chunks) {
+    const asc = parseASC(this.asc);
+
+    // 按 PTS 排序，保证音视频交错；稳定排序保留同 PTS 时的原始顺序
+    const sorted = chunks.map((c, i) => ({ c, i }))
+      .sort((a, b) => (a.c.pts - b.c.pts) || (a.i - b.i))
+      .map(x => x.c);
+
+    let firstVideo = true;
+    for (const c of sorted) {
       if (!c.data || !c.data.length) continue;
       const pts = c.pts || 0;
-      const pes = pesPacket(c.data, pts);
+      const isAudio = c.type === 'a';
+      let payload;
+      let pid;
+      if (isAudio) {
+        // raw AAC + ADTS 头
+        const adts = adtsHeader(7 + c.data.length, asc);
+        payload = pesPacket(Buffer.concat([adts, c.data]), pts, 0xc0);
+        pid = AUDIO_PID;
+      } else {
+        payload = pesPacket(c.data, pts, 0xe0);
+        pid = VIDEO_PID;
+      }
       let off = 0;
       let pesFirst = true;
-      while (off < pes.length) {
-        // 每个分片的第一帧带 PCR，且与 PTS 同时基
-        const pcr = first && pesFirst ? pts : null;
+      while (off < payload.length) {
+        // 首帧视频带 PCR，且与 PTS 同时基；音频不带 PCR
+        const pcr = (!isAudio && firstVideo && pesFirst) ? pts : null;
         const room = pcr !== null ? 176 : 184;
-        const n = Math.min(room, pes.length - off);
-        const slice = pes.subarray(off, off + n);
-        parts.push(tsPacket(VIDEO_PID, pesFirst, slice, this.nextCC(VIDEO_PID), pcr));
+        const n = Math.min(room, payload.length - off);
+        const slice = payload.subarray(off, off + n);
+        parts.push(tsPacket(pid, pesFirst, slice, this.nextCC(pid), pcr));
         off += n;
         pesFirst = false;
       }
-      first = false;
+      if (!isAudio) firstVideo = false;
     }
     return Buffer.concat(parts);
   }
 }
 
-module.exports = { TSMuxer, crc32, encodePTS };
+module.exports = { TSMuxer, crc32, encodePTS, parseASC, adtsHeader, VIDEO_PID, AUDIO_PID, PMT_PID };

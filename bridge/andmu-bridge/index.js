@@ -191,15 +191,22 @@ const INJECT_EXPR = `(function(){
     if(v.readyState < 2) return JSON.stringify({ok:false,err:'video not ready rs='+v.readyState});
     var fps = FPS;
     var keyEvery = KEYEVERY;
+
+    function toB64(buf){
+      var s='';
+      for(var i=0;i<buf.length;i+=8192) s += String.fromCharCode.apply(null, buf.subarray(i,i+8192));
+      return btoa(s);
+    }
+
+    // ---------- 视频：VideoFrame -> H.264 annexb ----------
     var enc = new VideoEncoder({
       output: function(chunk, meta){
         var buf = new Uint8Array(chunk.byteLength);
         chunk.copyTo(buf);
-        var s='';
-        for(var i=0;i<buf.length;i+=8192) s += String.fromCharCode.apply(null, buf.subarray(i,i+8192));
         if(window.__rgPush) window.__rgPush(JSON.stringify({
-          b64: btoa(s), ts: chunk.timestamp/1000000, key: chunk.type==='key'
+          type: 'v', b64: toB64(buf), ts: chunk.timestamp/1000000, key: chunk.type==='key'
         }));
+        chunk.close();
       },
       error: function(e){ if(window.__rgPush) window.__rgPush(JSON.stringify({error:String(e)})); }
     });
@@ -207,6 +214,54 @@ const INJECT_EXPR = `(function(){
       codec: 'avc1.42001f', width: v.videoWidth||1280, height: v.videoHeight||720,
       bitrate: 1500000, framerate: fps, avc: { format: 'annexb' }
     });
+
+    // ---------- 音频：MediaElementSource -> AAC ----------
+    // 注意：captureStream() 的音频轨道在 --mute-audio 下是静音的，
+    // 必须从 HTMLMediaElement 直接取（createMediaElementSource），实测有真实信号。
+    // WebCodecs 输出 raw AAC（无 ADTS 头），desc 是 AudioSpecificConfig，
+    // Node 端会据此补 ADTS 头再封装进 TS。
+    var aenc=null, ac=null, amp=null, asrc=null, audioErr='', audioCfg=null;
+    try {
+      ac = new AudioContext({ sampleRate: 48000 });
+      asrc = ac.createMediaElementSource(v);
+      amp = ac.createScriptProcessor(4096, 2, 2);
+      aenc = new AudioEncoder({
+        output: function(chunk, meta){
+          var buf = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(buf);
+          var desc='';
+          if(meta.decoderConfig && meta.decoderConfig.description){
+            var dd=new Uint8Array(meta.decoderConfig.description);
+            var ds=''; for(var j=0;j<dd.length;j++) ds+=String.fromCharCode(dd[j]);
+            desc=btoa(ds);
+          }
+          if(window.__rgPush) window.__rgPush(JSON.stringify({
+            type: 'a', b64: toB64(buf), ts: chunk.timestamp/1000000,
+            dur: (chunk.duration||0)/1000000, desc: desc
+          }));
+          chunk.close();
+        },
+        error: function(e){ audioErr = String(e); }
+      });
+      aenc.configure({ codec:'mp4a.40.2', sampleRate:48000, numberOfChannels:2, bitrate:96000 });
+      amp.onaudioprocess = function(e){
+        if(e.inputBuffer.numberOfChannels < 1) return;
+        var L = e.inputBuffer.getChannelData(0);
+        var R = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : L;
+        var planar = new Float32Array(L.length*2);
+        planar.set(L, 0); planar.set(R, L.length);
+        try {
+          var ad = new AudioData({
+            format:'f32-planar', sampleRate:48000, numberOfFrames:L.length,
+            numberOfChannels:2, timestamp: Math.round(performance.now()*1000), data:planar
+          });
+          aenc.encode(ad); ad.close();
+        }catch(err){ audioErr = String(err); }
+      };
+      asrc.connect(amp); amp.connect(ac.destination);
+      audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:96000 };
+    } catch(e){ audioErr = String(e); }
+
     var n=0, running=true;
     function pump(){
       if(!running) return;
@@ -221,9 +276,17 @@ const INJECT_EXPR = `(function(){
     }
     pump();
     window.__rgStreamer = {
-      stop: function(){ running=false; try{enc.close();}catch(e){} }
+      stop: function(){
+        running=false;
+        try{enc.close();}catch(e){}
+        try{if(amp){amp.onaudioprocess=null;amp.disconnect();}}catch(e){}
+        try{if(asrc)asrc.disconnect();}catch(e){}
+        try{if(aenc)aenc.close();}catch(e){}
+        try{if(ac)ac.close();}catch(e){}
+      }
     };
-    return JSON.stringify({ok:true, w:v.videoWidth, h:v.videoHeight, codec:enc.codec});
+    return JSON.stringify({ok:true, w:v.videoWidth, h:v.videoHeight, codec:enc.codec,
+      audio: audioCfg, audioErr: audioErr});
   }catch(e){ return JSON.stringify({ok:false,err:e.message}); }
 })()`;
 
@@ -260,7 +323,17 @@ async function attachPlayer(device) {
       if (m.error) { rec.error = m.error; return; }
       rec.lastFrame = Date.now();
       const buf = Buffer.from(m.b64, 'base64');
-      writer.push({ data: buf, pts: m.ts || Date.now() / 1000, key: !!m.key });
+      if (m.type === 'a') {
+        // AAC 音频帧：desc 是首个 chunk 携带的 AudioSpecificConfig
+        writer.pushAudio({
+          data: buf, pts: m.ts || Date.now() / 1000,
+          dur: m.dur || 0.021333,
+          desc: m.desc ? Buffer.from(m.desc, 'base64') : null
+        });
+      } else {
+        // H.264 视频帧（缺省 type 兼容旧版插件）
+        writer.push({ data: buf, pts: m.ts || Date.now() / 1000, key: !!m.key });
+      }
       rec.status = 'live';
     } catch (e) { rec.error = e.message; }
   });
@@ -274,7 +347,12 @@ async function attachPlayer(device) {
         const r = await client.evaluate(INJECT_EXPR
           .replace('FPS', String(cfg.fps)).replace('KEYEVERY', String(cfg.keyframeEvery)), c.id);
         const info = typeof r === 'string' ? JSON.parse(r) : r;
-        if (info?.ok) { injected = true; log(`[${key}] 编码注入成功 ${info.w}x${info.h}`); break; }
+        if (info?.ok) {
+          injected = true;
+          const aud = info.audio ? `${info.audio.codec}/${info.audio.sampleRate}Hz/${info.audio.channels}ch` : '不可用';
+          log(`[${key}] 编码注入成功 ${info.w}x${info.h} 视频H264 音频${aud}${info.audioErr ? ' (audioErr=' + info.audioErr + ')' : ''}`);
+          break;
+        }
       } catch { /* 继续轮询 */ }
     }
     if (injected) break;
@@ -369,6 +447,7 @@ function startHTTP() {
         status: s.status,
         error: s.error,
         frames: s.writer.frames,
+        audio_frames: s.writer.audioFrames,
         last_frame_age: s.lastFrame ? Math.round((now - s.lastFrame) / 1000) : -1
       }));
       res.writeHead(200, { 'Content-Type': 'application/json' });

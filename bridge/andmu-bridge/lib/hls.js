@@ -18,7 +18,10 @@ class HLSWriter {
     this.sequence = 0;
     this.startedAt = Date.now() / 1000;
     this.bytes = 0;
-    this.frames = 0;
+    this.frames = 0;        // 视频帧数
+    this.audioFrames = 0;   // 音频帧数
+    this.maxPts = 0;        // 已见过最大 PTS（音视频共享同一时基）
+    this.segmentStart = null;
     fs.mkdirSync(this.dir, { recursive: true });
     for (const f of fs.readdirSync(this.dir)) {
       if (f.endsWith('.ts') || f === 'index.m3u8') {
@@ -27,19 +30,31 @@ class HLSWriter {
     }
   }
 
-  // chunk: { data: Buffer, pts: number, key: boolean }
-  push(chunk) {
+  _push(chunk, isAudio) {
     this.pending.push(chunk);
-    this.frames++;
-    const newest = this.pending[this.pending.length - 1]?.pts ?? 0;
-    const oldest = this.pending[0]?.pts ?? newest;
-    if (newest - oldest >= this.segmentSeconds) this.flush();
+    if (isAudio) this.audioFrames++; else this.frames++;
+    const pts = chunk.pts || 0;
+    if (pts > this.maxPts) this.maxPts = pts;
+    if (this.segmentStart === null) this.segmentStart = pts;
+    // 按时间轴推进切分片。音视频共用 performance.now() 时基，混在一个 pending 里。
+    if (this.maxPts - this.segmentStart >= this.segmentSeconds) this.flush();
+  }
+
+  // 视频帧：{ data: Buffer(annexb), pts: seconds, key: boolean }
+  push(chunk) {
+    this._push(chunk, false);
+  }
+
+  // 音频帧：{ data: Buffer(raw AAC), pts: seconds, dur: seconds, desc: Buffer(ASC) }
+  pushAudio(chunk) {
+    this._push({ ...chunk, type: 'a' }, true);
   }
 
   flush() {
     if (!this.pending.length) return;
     const chunks = this.pending;
     this.pending = [];
+    this.segmentStart = null;
     const buf = this.muxer.mux(chunks);
     if (!buf.length) return;
     const name = `seg-${String(this.sequence).padStart(6, '0')}.ts`;
@@ -81,6 +96,7 @@ class HLSWriter {
       key: path.basename(this.dir),
       sequence: this.sequence,
       frames: this.frames,
+      audioFrames: this.audioFrames,
       bytes: this.bytes,
       url: `hls/${path.basename(this.dir)}/index.m3u8`
     };
