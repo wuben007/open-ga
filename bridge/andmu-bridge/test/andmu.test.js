@@ -149,3 +149,31 @@ test('PCR 与 PTS 同时基且数值一致', () => {
   assert.ok(ptsAt > 0, '应找到 PES 头');
   assert.equal(decodePTS(pkt.subarray(ptsAt + 9, ptsAt + 14)), pcr);
 });
+
+// PES PTS_DTS_flags 必须在 byte7（flags2）的 bit7 = 1。
+// 曾误把 0x80 写到 byte6、byte7 留 0，PTS 数据虽在但标志位=0，
+// go2rtc demuxer 读到 ptsi=0 → PTS 全 0 → RTP 时间戳全 0 → VLC 卡顿。
+test('PES 头 PTS 标志位置位（byte7 bit7），demuxer 才能读到 PTS', () => {
+  const out = new TSMuxer().mux([
+    { data: Buffer.from([0, 0, 0, 1, 0x65, 0xaa, 0xbb]), pts: 12.5, key: true }
+  ]);
+  let found = false;
+  for (let o = 0; o < out.length; o += 188) {
+    const pkt = out.subarray(o, o + 188);
+    if (pkt[1] & 0x40) {
+      let pos = 4;
+      if (pkt[3] & 0x20) pos = 5 + pkt[4];
+      if (pos + 14 <= 188 && pkt[pos] === 0 && pkt[pos + 1] === 0 &&
+          pkt[pos + 2] === 1 && pkt[pos + 3] === 0xe0) {
+        const flags1 = pkt[pos + 6], flags2 = pkt[pos + 7];
+        assert.equal(flags1 & 0xc0, 0x80, 'byte6 高 2 位应为 marker 10');
+        assert.equal((flags2 >> 6) & 0x03, 0x02, 'PTS_DTS_flags 应为 10 (PTS only)');
+        assert.equal(pkt[pos + 8], 5, 'header_data_length 应为 5');
+        assert.equal(decodePTS(pkt.subarray(pos + 9, pos + 14)), Math.round(12.5 * 90000));
+        found = true;
+        break;
+      }
+    }
+  }
+  assert.ok(found, '应找到视频 PES 包');
+});

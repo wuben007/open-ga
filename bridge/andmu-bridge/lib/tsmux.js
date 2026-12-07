@@ -103,8 +103,12 @@ function pesPacket(annexb, ptsSeconds) {
     pes[4] = (len >> 8) & 0xff;
     pes[5] = len & 0xff;
   }
-  pes[6] = 0x80;                                   // '10' + PTS only
-  pes[7] = 0x00;                                   // flags2
+  // PES 头两个标志字节：byte6 高 2 位必须是 marker '10'；
+  // PTS_DTS_flags 在 byte7 的 bit7..6（01=DTS only, 10=PTS only, 11=both）。
+  // 曾把 0x80 误写到 byte6、byte7 留 0，导致 PTS 标志位=0，
+  // go2rtc demuxer 读到 ptsi=0 把 PTS 当 0 → RTP 时间戳全 0 → VLC 卡顿。
+  pes[6] = 0x80;                                   // marker bits '10'
+  pes[7] = 0x80;                                   // PTS_DTS_flags = '10' (PTS only)
   pes[8] = pts.length;                             // header_data_length = 5
   pts.copy(pes, 9);
   return Buffer.concat([pes, annexb]);
