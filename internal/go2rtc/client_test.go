@@ -72,9 +72,11 @@ func TestHTTPDeleteStreamPath(t *testing.T) {
 }
 
 func TestEmbeddedStreamsUnmarshal(t *testing.T) {
-	// 模拟 go2rtc /api/streams 的响应结构
+	// 模拟 go2rtc /api/streams 的真实响应：id 是数字，不是字符串。
+	// 回归：id 声明为 string 时 Unmarshal 报错，embeddedStreams 会丢掉整路流，
+	// 导致 bytes_recv 恒为 0、界面码率恒显示 0 B。
 	payload := map[string]json.RawMessage{
-		"cam1": json.RawMessage(`{"producers":[{"url":"rtsp://x","bytes_recv":1234}],"consumers":null}`),
+		"cam1": json.RawMessage(`{"producers":[{"id":4,"url":"rtsp://x","state":"live","bytes_recv":1234,"receivers":[{"id":5,"bytes":1234}]}],"consumers":[{"id":3,"protocol":"rtsp+tcp"}]}`),
 	}
 	out := make(StreamsResponse, len(payload))
 	for name, data := range payload {

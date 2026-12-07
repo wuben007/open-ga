@@ -52,8 +52,12 @@ type StreamInfo struct {
 	Consumers []Consumer `json:"consumers"`
 }
 
+// Producer.ID / Consumer.ID 用 any：go2rtc 实际返回的是数字（如 "id":4），
+// 若声明为 string，json.Unmarshal 会报 "cannot unmarshal number into string"，
+// embeddedStreams 随后 continue 丢掉整路流 → 字节数恒为 0、界面码率恒显示 0 B。
+// 本程序并不读取这两个 id 的值，只需保证解析不失败。
 type Producer struct {
-	ID        string `json:"id"`
+	ID        any    `json:"id"`
 	State     string `json:"state"`
 	BytesRecv int64  `json:"bytes_recv"`
 	Codec     string `json:"codec"`
@@ -62,7 +66,7 @@ type Producer struct {
 }
 
 type Consumer struct {
-	ID string `json:"id"`
+	ID any `json:"id"`
 }
 
 // Streams 拉取全部流状态。
