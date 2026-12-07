@@ -23,6 +23,7 @@ import (
 	"rg/internal/crypto"
 	"rg/internal/go2rtc"
 	"rg/internal/model"
+	"rg/internal/push"
 	"rg/internal/store"
 	"rg/web"
 )
@@ -117,8 +118,18 @@ func main() {
 	credJSON, _ := json.Marshal(map[string]any{
 		"username": user, "password": pass,
 		"url_pattern": fmt.Sprintf("rtsp://<RG>:%d/{stream_name}", cfg.RTSPPort),
+		// 带凭据的完整模板，VLC/ffplay 直接可用（非本机访问必须带账号密码）
+		"url_pattern_auth": fmt.Sprintf("rtsp://%s:%s@<RG>:%d/{stream_name}", user, pass, cfg.RTSPPort),
 	})
 	_ = st.SetSetting("rtsp_credentials", string(credJSON))
+
+	if cfg.RTSPLoopbackOnly() {
+		logger.Warn("RTSP 只监听本机，其他设备/手机无法拉流；需要局域网订阅请把 config.json 的 rtsp_bind 改为 0.0.0.0 后重启",
+			"rtsp_bind", cfg.RTSPBind, "port", cfg.RTSPPort)
+	} else {
+		logger.Info("RTSP 已对外开放（非本机访问需带账号密码）",
+			"rtsp_bind", cfg.RTSPBind, "port", cfg.RTSPPort, "user", user)
+	}
 
 	// go2rtc 已编译进本程序，在进程内直接启动，无需外部二进制。
 	if err := go2rtc.StartEmbedded(g2cCfgPath, cfg.RTSPPort, cfg.RTSPBind); err != nil {
@@ -158,7 +169,7 @@ func main() {
 	if streams, err := st.ListStreams(); err == nil {
 		for _, s := range streams {
 			if s.Enabled && s.SourceTemplate != "" {
-				if err := client.AddStream(s.Name, s.SourceTemplate); err != nil {
+				if err := client.AddStream(s.Name, bridge.NormalizeSource(s.SourceTemplate)); err != nil {
 					logger.Warn("恢复流失败", "stream", s.Name, "err", err)
 				}
 			}
@@ -188,6 +199,11 @@ func main() {
 	// HTTP 服务
 	api.SetStaticFS(web.FS)
 	apiServer := api.New(cfg, st, km, client, logger)
+	// 推流目标要在流注册进 go2rtc 之后再恢复，否则首轮会因「流不存在」空转
+	pushMgr := push.New(st, logger)
+	pushMgr.Start()
+	defer pushMgr.Close()
+	apiServer.SetPush(pushMgr)
 	if bridgeMgr != nil {
 		apiServer.SetBridge(bridgeMgr.Supervisor(), bridgeMgr.Ensure)
 		apiServer.SetBridgeStatus(bridgeMgr.Status)

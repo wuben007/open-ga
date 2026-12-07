@@ -6,11 +6,12 @@
 
 | 模块 | 说明 |
 |---|---|
-| 数据层 | SQLite + WAL，8 张表，纯 Go 驱动（无 CGO） |
+| 数据层 | SQLite + WAL，10 张表，纯 Go 驱动（无 CGO） |
 | 凭据加密 | AES-256-GCM，独立 IV，Argon2id 主密码派生，key_version 轮转 |
 | **数据导入导出** | **全量加密归档 `.rgbak`：流、凭据、插件、告警规则/事件、用户、设置、操作日志。支持预览(dry-run)、三种冲突策略、原子导入** |
 | **go2rtc 内嵌** | **go2rtc v1.9.12 源码随仓库分发、编译进单一 exe；进程内直连 streams API，无需外部二进制与 REST 回环；自动恢复已注册流** |
 | **和目 CMCC-V1 接入** | **andmu-bridge：自动登录并发现一个账号下的全部摄像头，逐路转成 HLS 供 go2rtc 读取；支持自动重连与播放器票据刷新** |
+| **推流到外部平台** | **界面上给任意一路流配置 rtmp:// 目标，内嵌 go2rtc 直推（不转码、不依赖 ffmpeg），断线自动重连、重启自动恢复** |
 | 告警引擎 | 30s 采样，4 条规则（离线/无数据/低码率/频繁重连），静默期，邮件+Webhook |
 | 管理面 API | 流 CRUD、诊断、健康检查、事件、日志、设置、SP 凭据接口 |
 | Web 界面 | 内嵌单页应用，含导入导出 UI、诊断、密钥管理 |
@@ -121,7 +122,11 @@ CMCC-V1 是 P2P 云设备，局域网不开放 RTSP/ONVIF。RG 通过 `andmu-bri
 
 1. 用 Edge/Chrome CDP 登录和目，调用设备列表接口发现**账号下全部在线摄像头**
 2. 每台设备打开独立播放器标签页，用 WebCodecs 编码 H.264 Annex-B
-3. 封装为 MPEG-TS/HLS，由 go2rtc 的 `hls://` source 读取并输出 RTSP/WebRTC
+3. 封装为 MPEG-TS/HLS，由 go2rtc 以普通 `http://…/index.m3u8` 源读取并输出 RTSP/WebRTC
+
+> go2rtc 的源协议里**没有 `hls`**。HLS 源要写成普通的 `http://` 地址，go2rtc 按
+> `.m3u8` 扩展名或 `Content-Type: application/vnd.apple.mpegurl` 自动走 HLS 解复用。
+> 早期模板写成 `hls://http://…` 会让注册静默失败——RTSP 地址能连上、但永远没有画面。
 
 启用方式（Windows 需安装 Node.js 22+ 与 Edge）：
 
@@ -146,6 +151,80 @@ curl -X POST http://localhost:8080/api/andmu/import \
 
 > 注意：这套方案依赖浏览器解码，CPU 占用与摄像头路数正相关；`RG_ANDMU_BRIDGE_MAX_STREAMS` 默认限制 8 路。
 
+## 用 VLC / ffplay 拉流
+
+流列表里每条流都有「复制地址」，给的是**带账号密码的完整地址**，直接粘进 VLC 即可：
+
+```
+rtsp://sp_1a2b3c4d5e6f:9f3c...@192.168.1.20:8554/andmu_abcdef123456
+```
+
+拉流失败的五个常见原因，按出现频率排：
+
+1. **地址里没有账号密码**。go2rtc 对非本机访问强制鉴权（本机 `127.0.0.1` 豁免），
+   只写 `rtsp://192.168.1.20:8554/流名` 会拿到 401，VLC 的表现就是「无法打开 MRL」。
+   凭据首次启动随机生成，界面上会自动拼进地址；也可用
+   `GET /api/streams/{name}/credentials` 取。
+2. **能连上但完全没有画面（黑屏 / 一直缓冲）**。检查该流的源是否真的在产流：
+   ```bash
+   curl -s http://127.0.0.1:1984/api/streams | python -m json.tool
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:1985/hls/<key>/index.m3u8
+   ```
+   源地址里出现 `hls://` 前缀、或 `/hls/<key>/index.m3u8` 返回 404，
+   都说明插件没在出流（v0.4.2 之前的版本会把源地址写成 `hls://http://…`，
+   go2rtc 不认识这个协议，注册会静默失败，升级后自动修正）。
+3. **`rtsp_bind` 还是 `127.0.0.1`**。此时只有同一台电脑能拉流，手机/其他电脑连接被拒绝。
+   默认已改为 `0.0.0.0`；老版本生成的 `config.json` 需要手动改一行后重启。
+4. **Windows 防火墙**拦了 8554/tcp。首次监听时弹的提示要允许「专用网络」。
+5. **VLC 默认走 UDP 收 RTP**。go2rtc 的 RTSP 服务只支持 TCP，VLC 会先发 UDP 的 SETUP
+   收到 `461 Unsupported transport`，正常情况下会自动回退到 TCP；不会回退时在
+   VLC 里 工具 → 首选项 → 输入/编解码器 → 勾选「RTP over RTSP (TCP)」，
+   或命令行 `vlc --rtsp-tcp rtsp://...`。
+
+不依赖 VLC 的快速自检：
+
+```bash
+# 本机（免鉴权）
+ffplay -rtsp_transport tcp rtsp://127.0.0.1:8554/流名
+# 其他设备（带账号密码）
+ffplay -rtsp_transport tcp "rtsp://sp_xxx:密码@192.168.1.20:8554/流名"
+```
+
+输出是 H.264 Baseline（和目 H.265 在浏览器里转码后的结果），VLC、ffplay、
+绝大多数 NVR/流媒体平台都能直接播，不需要再转码。
+
+## 推流到其他平台（RTMP）
+
+「流管理」表格里每条流都有「推流」按钮：填平台给的推流地址即可，一个流可以同时推多个目标。
+推流由内嵌 go2rtc 完成（FLV 封装 + 纯 Go RTMP 客户端），**不依赖 ffmpeg、不做转码**。
+
+- 地址格式：`rtmp://` / `rtmps://`（也接受 `rtsp://`，用于推给另一台 RTSP 服务器）。
+  平台一般给「推流地址」和「推流码」两段，拼成 `rtmp://host/app/推流码`。
+- 源编码必须是 H.264。和目的 H.265 在浏览器侧已经转成 H.264，所以可以直接推；
+  平台要求的分辨率/码率请在平台侧设置，本地不转码。
+- 状态：`连接中` → `已推流`；对端断开后进入 `重连中`，每 5 秒重试一次；
+  失败时把最后一次错误显示在地址下方（鉴权失败、域名解析不了都能看出来）。
+- 「停止」只断开这一个目标，正在用 RTSP/HLS 看同一路流的播放器不受影响；
+  rg 重启后会自动恢复所有启用中的目标。
+- 推流地址里含推流码（等同密码）：界面列表做了打码，悬停可看全量；
+  操作日志只记录目标 id，不落地址。推流目标**不参与**数据导入导出，换机后重新添加。
+
+对应 API（鉴权同管理面，`X-RG-Token`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/streams/{name}/push` | 列出目标与运行态 |
+| POST | `/api/streams/{name}/push` | 新增，body `{"url":"rtmp://..."}` |
+| PUT | `/api/push/{id}` | 启停，body `{"enabled":true/false}` |
+| DELETE | `/api/push/{id}` | 删除并立即断开 |
+
+```bash
+TOKEN=...   # POST /api/login 拿到
+curl -X POST http://127.0.0.1:18080/api/streams/cam1/push \
+  -H "X-RG-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"url":"rtmp://push.example.com/live/你的推流码"}'
+```
+
 ## 配置
 
 ### 配置文件（推荐）
@@ -164,7 +243,7 @@ curl -X POST http://localhost:8080/api/andmu/import \
   "listen": "0.0.0.0:8080",
   "data_dir": "C:\\ProgramData\\rg",
   "rtsp_port": 8554,
-  "rtsp_bind": "127.0.0.1",
+  "rtsp_bind": "0.0.0.0",
   "always_on": true,
   "sample_every": 30,
   "log_level": "info",
@@ -206,7 +285,7 @@ curl -X POST http://localhost:8080/api/andmu/import \
 | `RG_CONFIG` | 空 | 指定 JSON 配置文件路径，留空则用数据目录下的 `config.json` |
 | `RG_MASTER_PASSPHRASE` | 空 | 启动时用该主密码解锁凭据库（Linux/Docker 自动解锁用）。**只支持环境变量，不写进配置文件**，避免主密码明文落盘 |
 | `RG_RTSP_PORT` | `8554` | RTSP 输出端口 |
-| `RG_RTSP_BIND` | `127.0.0.1` | RTSP/WebRTC 监听地址；需供外部平台拉流时设为 `0.0.0.0` |
+| `RG_RTSP_BIND` | `0.0.0.0` | RTSP/WebRTC 监听地址；只想本机拉流时设为 `127.0.0.1` |
 | `RG_ANDMU_BRIDGE_ENABLED` | `true` | 启用和目 bridge |
 | `RG_ANDMU_BRIDGE_PORT` | `1985` | bridge HTTP/HLS 端口 |
 | `RG_ANDMU_BRIDGE_NODE` | 包内 `runtime/node.exe` | Node 运行时；留空时按「包内 > PATH」顺序查找 |
@@ -229,6 +308,7 @@ rg/
     backup/               全量导入导出
     go2rtc/               内嵌 go2rtc 客户端（进程内直连 + 兼容 HTTP 模式）
     bridge/               andmu-bridge 子进程管理与配置生成
+    push/                 推流目标管理（重连、状态、启停）
   third_party/go2rtc/     go2rtc v1.9.12 完整源码（MIT），含 rgbridge 桥接包
     alert/                采样 + 规则 + 通知
     api/                  HTTP handler + 鉴权 + 静态资源

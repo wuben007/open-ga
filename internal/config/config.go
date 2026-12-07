@@ -17,7 +17,7 @@ type Config struct {
 	Go2rtcAPI    string `json:"go2rtc_api"` // go2rtc API 地址
 	Go2rtcBin    string `json:"go2rtc_bin"` // go2rtc 二进制路径，空则自动查找
 	RTSPPort     int    `json:"rtsp_port"`
-	RTSPBind     string `json:"rtsp_bind"`    // go2rtc RTSP/WebRTC 监听地址，默认仅本机
+	RTSPBind     string `json:"rtsp_bind"`    // go2rtc RTSP/WebRTC 监听地址：0.0.0.0 局域网可拉流，127.0.0.1 仅本机
 	AlwaysOn     bool   `json:"always_on"`    // 常驻拉流，默认 true
 	SampleEvery  int    `json:"sample_every"` // 采样间隔秒
 	LogLevel     string `json:"log_level"`
@@ -56,12 +56,14 @@ func DefaultPath(dataDir string) string { return filepath.Join(dataDir, "config.
 func Default() *Config {
 	dataDir := DefaultDataDir()
 	return &Config{
-		Listen:      "0.0.0.0:8080",
-		DataDir:     dataDir,
-		Go2rtcAPI:   "http://127.0.0.1:1984",
-		Go2rtcBin:   "",
-		RTSPPort:    8554,
-		RTSPBind:    "127.0.0.1",
+		Listen:    "0.0.0.0:8080",
+		DataDir:   dataDir,
+		Go2rtcAPI: "http://127.0.0.1:1984",
+		Go2rtcBin: "",
+		RTSPPort:  8554,
+		// 与 go2rtc 官方默认一致（:8554 监听所有网卡）。RTSP 带随机账号密码，
+		// 非本机访问必须鉴权；只想本机用就改成 127.0.0.1。
+		RTSPBind:    "0.0.0.0",
 		AlwaysOn:    true,
 		SampleEvery: 30,
 		LogLevel:    "info",
@@ -143,6 +145,13 @@ func Load(path string) (*Config, error) {
 
 // DBPath 返回 SQLite 文件路径。
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "rg.db") }
+
+// RTSPLoopbackOnly 报告 RTSP 是否只监听本机回环。只监听回环时，
+// 同一台机器上的 VLC/ffplay 能用 127.0.0.1 拉流，其他设备一律连不上。
+func (c *Config) RTSPLoopbackOnly() bool {
+	b := strings.TrimSpace(c.RTSPBind)
+	return b == "" || b == "localhost" || strings.HasPrefix(b, "127.")
+}
 
 // Save 把当前配置写成 JSON 文件（原子写入）。首次启动时会自动生成一份，
 // 之后用户直接改这个文件即可，不必再记环境变量。

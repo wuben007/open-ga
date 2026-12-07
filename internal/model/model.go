@@ -102,6 +102,17 @@ type Sample struct {
 	Online    bool   `json:"online"`
 }
 
+// PushTarget 一路流的推流目标（rtmp:// / rtmps:// 等）。
+// 地址里通常带着平台推流码，属于敏感信息，只在管理面接口返回，不进日志。
+type PushTarget struct {
+	ID        int64     `json:"id"`
+	Stream    string    `json:"stream"`
+	URL       string    `json:"url"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // Snapshot 是导入导出的全量数据载体。凭据在此结构中为明文，
 // 仅在加密归档内部出现；落盘前由 backup 包整体加密。
 type Snapshot struct {

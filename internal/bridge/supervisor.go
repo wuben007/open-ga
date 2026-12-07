@@ -223,8 +223,14 @@ func (w logWriter) Write(p []byte) (int, error) {
 var safeNameRE = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 
 // SafeKey 生成 HLS 目录安全名。
+// 规则必须与插件侧 lib/hls.js 的 safeKey 完全一致（含 80 字符截断），
+// 否则 rg 拼出来的 /hls/<key>/index.m3u8 会指向不存在的目录，播放器拿到 404。
 func SafeKey(s string) string {
-	return safeNameRE.ReplaceAllString(s, "_")
+	out := safeNameRE.ReplaceAllString(s, "_")
+	if len(out) > 80 {
+		out = out[:80]
+	}
+	return out
 }
 
 // BuildConfig 从 RG 数据库构建 bridge 配置：一个账号下的所有 cmcc-v1 流都会被包含。

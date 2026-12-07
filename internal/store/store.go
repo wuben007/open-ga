@@ -125,9 +125,34 @@ CREATE TABLE IF NOT EXISTS samples (
   online INTEGER NOT NULL,
   PRIMARY KEY(stream, at)
 );
+CREATE TABLE IF NOT EXISTS push_targets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  stream_name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_push_unique ON push_targets(stream_name, url);
 `
 	_, err := s.DB.Exec(schema)
-	return err
+	if err != nil {
+		return err
+	}
+	// go2rtc 没有 hls 源协议，HLS 源要写成普通 http 地址（按 .m3u8 识别）。
+	// 升级前建的流和插件模板都带着错误的 hls:// 前缀，这里一次性纠正。
+	for _, q := range []string{
+		`UPDATE streams SET source_template = substr(source_template, 7)
+		   WHERE lower(source_template) LIKE 'hls://http://%' OR lower(source_template) LIKE 'hls://https://%'`,
+		`UPDATE plugins SET template = substr(template, 7)
+		   WHERE lower(template) LIKE 'hls://http://%' OR lower(template) LIKE 'hls://https://%'`,
+		`UPDATE plugins SET go2rtc_source = 'http' WHERE type = 'cmcc-v1' AND go2rtc_source = 'hls'`,
+	} {
+		if _, err := s.DB.Exec(q); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) seedPlugins() error {
@@ -139,7 +164,7 @@ func (s *Store) seedPlugins() error {
 		{Type: "tuya", Go2rtcSource: "tuya", RequiredFields: `["username","password","device_id"]`, Template: "tuya://{username}:{password}@{device_id}", BuiltIn: true},
 		{Type: "dvrip", Go2rtcSource: "dvrip", RequiredFields: `["host","username","password"]`, Template: "dvrip://{username}:{password}@{host}", BuiltIn: true},
 		{Type: "ffmpeg", Go2rtcSource: "ffmpeg", RequiredFields: `["cmd"]`, Template: "ffmpeg:{cmd}", BuiltIn: true},
-		{Type: "cmcc-v1", Go2rtcSource: "hls", RequiredFields: `["mac","account","password"]`, Template: "hls://http://127.0.0.1:1985/hls/{mac}/index.m3u8", BuiltIn: true},
+		{Type: "cmcc-v1", Go2rtcSource: "http", RequiredFields: `["mac","account","password"]`, Template: "http://127.0.0.1:1985/hls/{mac}/index.m3u8", BuiltIn: true},
 	}
 	for _, p := range plugins {
 		_, err := s.DB.Exec(`INSERT OR IGNORE INTO plugins(type,go2rtc_source,required_fields,template,built_in) VALUES(?,?,?,?,?)`,
@@ -231,6 +256,82 @@ func (s *Store) UpdateStream(st *model.Stream) error {
 
 func (s *Store) DeleteStream(name string) error {
 	_, err := s.DB.Exec(`DELETE FROM streams WHERE name=?`, name)
+	return err
+}
+
+// ---- Push targets ----
+
+const pushCols = `id,stream_name,url,enabled,created_at,updated_at`
+
+func scanPush(row interface{ Scan(...any) error }) (*model.PushTarget, error) {
+	var p model.PushTarget
+	var enabled int
+	var created, updated string
+	if err := row.Scan(&p.ID, &p.Stream, &p.URL, &enabled, &created, &updated); err != nil {
+		return nil, err
+	}
+	p.Enabled = enabled != 0
+	p.CreatedAt, _ = time.Parse(time.RFC3339, created)
+	p.UpdatedAt, _ = time.Parse(time.RFC3339, updated)
+	return &p, nil
+}
+
+// ListPushTargets 列出推流目标；stream 为空时返回全部。
+func (s *Store) ListPushTargets(stream string) ([]model.PushTarget, error) {
+	q := `SELECT ` + pushCols + ` FROM push_targets`
+	var args []any
+	if stream != "" {
+		q += ` WHERE stream_name=?`
+		args = append(args, stream)
+	}
+	q += ` ORDER BY id`
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.PushTarget
+	for rows.Next() {
+		p, err := scanPush(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetPushTarget(id int64) (*model.PushTarget, error) {
+	return scanPush(s.DB.QueryRow(`SELECT `+pushCols+` FROM push_targets WHERE id=?`, id))
+}
+
+// CreatePushTarget 新建推流目标。同一路流下地址重复时返回唯一索引错误。
+func (s *Store) CreatePushTarget(p *model.PushTarget) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.DB.Exec(`INSERT INTO push_targets(stream_name,url,enabled,created_at,updated_at) VALUES(?,?,?,?,?)`,
+		p.Stream, p.URL, boolInt(p.Enabled), now, now)
+	if err != nil {
+		return err
+	}
+	p.ID, _ = res.LastInsertId()
+	p.CreatedAt, _ = time.Parse(time.RFC3339, now)
+	p.UpdatedAt = p.CreatedAt
+	return nil
+}
+
+func (s *Store) SetPushTargetEnabled(id int64, enabled bool) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.DB.Exec(`UPDATE push_targets SET enabled=?,updated_at=? WHERE id=?`, boolInt(enabled), now, id)
+	return err
+}
+
+func (s *Store) DeletePushTarget(id int64) error {
+	_, err := s.DB.Exec(`DELETE FROM push_targets WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) DeletePushTargetsByStream(stream string) error {
+	_, err := s.DB.Exec(`DELETE FROM push_targets WHERE stream_name=?`, stream)
 	return err
 }
 

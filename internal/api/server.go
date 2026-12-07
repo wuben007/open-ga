@@ -25,6 +25,7 @@ import (
 	"rg/internal/crypto"
 	"rg/internal/go2rtc"
 	"rg/internal/model"
+	"rg/internal/push"
 	"rg/internal/store"
 )
 
@@ -40,6 +41,7 @@ type Server struct {
 	backups      *backup.Service
 	client       *go2rtc.Client
 	bridge       *bridge.Supervisor
+	pushMgr      *push.Manager
 	logger       *slog.Logger
 	sessions     map[string]time.Time // token -> 过期时间
 	sessMu       sync.Mutex
@@ -64,6 +66,9 @@ func (s *Server) SetBridge(bs *bridge.Supervisor, rebuild func() error) {
 // SetBridgeStatus 注入插件巡检状态（重启次数、上次错误等），用于 /api/andmu/status。
 func (s *Server) SetBridgeStatus(fn func() map[string]any) { s.bridgeStatus = fn }
 
+// SetPush 注入推流管理器，用于界面上的推流目标增删启停。
+func (s *Server) SetPush(m *push.Manager) { s.pushMgr = m }
+
 // Handler 返回根 handler。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -74,6 +79,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/streams/{name}", s.handleUpdateStream)
 	mux.HandleFunc("DELETE /api/streams/{name}", s.handleDeleteStream)
 	mux.HandleFunc("POST /api/streams/{name}/test", s.handleTestStream)
+	// 推流到外部平台（RTMP/RTMPS/RTSP）
+	mux.HandleFunc("GET /api/streams/{name}/push", s.handleListPush)
+	mux.HandleFunc("POST /api/streams/{name}/push", s.handleCreatePush)
+	mux.HandleFunc("PUT /api/push/{id}", s.handleUpdatePush)
+	mux.HandleFunc("DELETE /api/push/{id}", s.handleDeletePush)
 	mux.HandleFunc("GET /api/plugins", s.handlePlugins)
 	mux.HandleFunc("GET /api/andmu/status", s.handleAndmuStatus)
 	mux.HandleFunc("GET /api/andmu/devices", s.handleAndmuDevices)
@@ -342,7 +352,7 @@ func (s *Server) handleListStreams(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"streams": streams, "statuses": statuses})
+	writeJSON(w, 200, map[string]any{"streams": streams, "statuses": statuses, "rtsp": s.rtspInfo()})
 }
 
 func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
@@ -382,7 +392,7 @@ func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "cmcc-v1 插件缺少 mac 字段")
 			return
 		}
-		source = fmt.Sprintf("hls://http://127.0.0.1:%d/hls/%s/index.m3u8",
+		source = fmt.Sprintf("http://127.0.0.1:%d/hls/%s/index.m3u8",
 			s.cfg.AndmuBridgePort, bridge.SafeKey(mac))
 	}
 	// 先把凭据加密好再落库：否则凭据库锁定时会留下一条没有密码的流，
@@ -502,6 +512,11 @@ func (s *Server) handleUpdateStream(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteStream(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	// 先断推流再删流：否则 go2rtc 里会留一个指向已删流的推流消费者
+	if s.pushMgr != nil {
+		s.pushMgr.StopStream(name)
+	}
+	_ = s.store.DeletePushTargetsByStream(name)
 	if err := s.store.DeleteStream(name); err != nil {
 		writeError(w, 500, err.Error())
 		return
@@ -694,7 +709,7 @@ func (s *Server) handleAndmuImport(w http.ResponseWriter, r *http.Request) {
 			skipped++
 			continue
 		}
-		source := fmt.Sprintf("hls://http://127.0.0.1:%d/hls/%s/index.m3u8",
+		source := fmt.Sprintf("http://127.0.0.1:%d/hls/%s/index.m3u8",
 			s.cfg.AndmuBridgePort, bridge.SafeKey(d.MAC))
 		st := &model.Stream{Name: name, PluginType: "cmcc-v1", SourceTemplate: source, Enabled: true}
 		if err := s.store.CreateStream(st); err != nil {

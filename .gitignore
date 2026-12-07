@@ -24,6 +24,10 @@ edge-bridge-profile/
 .chrome-*/
 bridge/andmu-bridge/hls/
 
+# 本地 RTSP 验证脚本的临时产物（脚本本身保留）
+/_test/hlslive/
+/_test/data/
+
 # Node
 node_modules/
 npm-debug.log*
@@ -40,3 +44,8 @@ rg.json
 Thumbs.db
 .idea/
 .vscode/
+
+# 测试脚手架生成的二进制样本与产物
+/_test/test.h264
+/_test/hlslive/
+/_test/data/

@@ -54,8 +54,47 @@ test('TS muxer 输出 188 字节对齐的 PAT/PMT/PES', () => {
   assert.equal(out.length % 188, 0);
   assert.equal(out[0], 0x47);
   assert.equal(out[1] & 0x1f, 0);
-  assert.equal(crc32(Buffer.from('123456789')), 0xcbf43926);
+  // CRC-32/MPEG-2（非反射，poly 0x04C11DB7），不是 zlib 的 0xCBF43926
+  assert.equal(crc32(Buffer.from('123456789')), 0x0376e6e7);
   assert.equal(encodePTS(0)[0], 0x21);
+});
+
+test('PSI 包带 pointer_field，且 section_length 与实际长度一致', () => {
+  const out = new TSMuxer().mux([{ data: Buffer.from([0, 0, 0, 1, 0x65, 1]), pts: 0, key: true }]);
+
+  const pat = out.subarray(0, 188);
+  assert.equal(pat[4], 0x00, 'PAT 负载首字节必须是 pointer_field');
+  assert.equal(pat[5], 0x00, 'table_id 应为 0x00');
+  assert.equal(((pat[6] & 0x0f) << 8) | pat[7], 13, 'PAT section_length');
+  // 段尾 CRC 必须自洽：把 CRC 一起再算一遍结果为 0
+  const patSection = pat.subarray(5, 5 + 3 + 13);
+  assert.equal(crc32(patSection), 0, 'PAT CRC 应自洽');
+
+  const pmt = out.subarray(188, 376);
+  assert.equal(pmt[4], 0x00, 'PMT 负载首字节必须是 pointer_field');
+  assert.equal(pmt[5], 0x02, 'table_id 应为 0x02');
+  assert.equal(((pmt[6] & 0x0f) << 8) | pmt[7], 18, 'PMT section_length');
+  const pmtSection = pmt.subarray(5, 5 + 3 + 18);
+  assert.equal(crc32(pmtSection), 0, 'PMT CRC 应自洽');
+});
+
+test('PES 头 header_data_length 只计 PTS，不夹带填充字节', () => {
+  const out = new TSMuxer().mux([{ data: Buffer.from([0, 0, 0, 1, 0x65, 1, 2, 3]), pts: 2, key: true }]);
+  // 跳过 PAT/PMT 两个包，找第一个带 PUSI 的视频包
+  let off = 188 * 2;
+  while (off < out.length && !(out[off + 1] & 0x40)) off += 188;
+  const p = out.subarray(off, off + 188);
+  // 该包带 PCR，负载从第 12 字节开始
+  const pes = p.subarray(12);
+  assert.equal(pes[0], 0x00);
+  assert.equal(pes[1], 0x00);
+  assert.equal(pes[2], 0x01);
+  assert.equal(pes[3], 0xe0);
+  assert.equal(pes[6] & 0xc0, 0x80, "PES flags 应为 '10'");
+  assert.equal(pes[8], 5, 'header_data_length 应为 5（仅 PTS）');
+  // 紧接着就是 Annex-B 起始码
+  assert.equal(pes[14], 0x00);
+  assert.equal(pes[17], 0x01);
 });
 
 test('HLSWriter 生成播放列表并按序列滚动', () => {

@@ -246,7 +246,10 @@ async function attachPlayer(device) {
   await client.send('Page.enable');
   await client.send('Runtime.addBinding', { name: '__rgPush' });
 
-  const writer = new HLSWriter(cfg.hlsDir, key);
+  // go2rtc 的 HLS 读取器是从播放列表里最旧的分片开始顺序读的，
+  // 保留窗口越大延迟越高。1 秒分片 + 保留 4 个 ≈ 2~3 秒延迟，
+  // 同时留够余量，避免播放器偶尔落后一拍就撞上已删除的分片。
+  const writer = new HLSWriter(cfg.hlsDir, key, 1, 4);
   const rec = { writer, client, targetId: target.id, device, status: 'starting', error: '', timer: null, lastFrame: 0 };
   state.streams.set(key, rec);
 
