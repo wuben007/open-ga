@@ -70,11 +70,15 @@ function pmtPacket(continuity) {
   return psiPacket(PMT_PID, Buffer.concat([section, tail]), continuity);
 }
 
+// JS 的位运算是 32 位的：1 << 33 实际等于 2，不是 8589934592。
+// 33 位时间戳必须用算术运算拆分，否则取模后只剩 0/1，PTS 全部错乱 → VLC 卡顿。
+const PTS_MOD = 8589934592; // 2^33
+
 function encodePTS(seconds) {
-  const ticks = Math.max(0, Math.round(seconds * 90000)) % (1 << 33);
-  const hi = (ticks >> 30) & 0x07;
-  const mid = (ticks >> 15) & 0x7fff;
-  const lo = ticks & 0x7fff;
+  const ticks = Math.max(0, Math.round(seconds * 90000)) % PTS_MOD;
+  const hi = Math.floor(ticks / 1073741824) & 0x07;  // bits 32..30 (2^30)
+  const mid = Math.floor(ticks / 32768) & 0x7fff;    // bits 29..15 (2^15)
+  const lo = ticks % 32768;                          // bits 14..0
   return Buffer.from([
     0x20 | (hi << 1) | 1,
     (mid >> 7) & 0xff,
@@ -119,13 +123,14 @@ function tsPacket(pid, start, payload, continuity, pcrSeconds) {
     pkt[3] = 0x30 | (continuity & 0x0f);   // adaptation + payload
     pkt[4] = 7;                            // adaptation_field_length
     pkt[5] = 0x10;                         // PCR flag
-    const base = Math.max(0, Math.round(pcrSeconds * 90000)) % (1 << 33);
+    const base = Math.max(0, Math.round(pcrSeconds * 90000)) % PTS_MOD;
     const ext = 0;
-    pkt[6] = (base >> 25) & 0xff;
-    pkt[7] = (base >> 17) & 0xff;
-    pkt[8] = (base >> 9) & 0xff;
-    pkt[9] = (base >> 1) & 0xff;
-    pkt[10] = ((base & 1) << 7) | 0x7e | ((ext >> 8) & 1);
+    // 同样避免 32 位右移截断 33 位 base
+    pkt[6] = Math.floor(base / 33554432) & 0xff;  // bits 32..25
+    pkt[7] = Math.floor(base / 131072) & 0xff;    // bits 24..17
+    pkt[8] = Math.floor(base / 512) & 0xff;       // bits 16..9
+    pkt[9] = Math.floor(base / 2) & 0xff;         // bits 8..1
+    pkt[10] = ((base % 2) << 7) | 0x7e | ((ext >> 8) & 1);
     pkt[11] = ext & 0xff;
     off = 12;
   } else {

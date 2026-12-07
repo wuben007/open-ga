@@ -113,3 +113,39 @@ test('HLSWriter 生成播放列表并按序列滚动', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// 33 位 PTS/PCR：JS 里 1<<33 === 2，曾导致时间戳只剩 0/1，
+// 浏览器直接播 HLS 无感，但 VLC 走 RTSP 时 go2rtc 依赖 PTS 转 RTP，画面卡顿。
+function decodePTS(b) {
+  const hi = (b[0] >> 1) & 0x07;
+  const mid = ((b[1] << 7) | (b[2] >> 1)) & 0x7fff;
+  const lo = ((b[3] << 7) | (b[4] >> 1)) & 0x7fff;
+  return hi * 1073741824 + mid * 32768 + lo;
+}
+
+test('PTS 正确编码 33 位时间戳（不是被 1<<33 截断的 0/1）', () => {
+  for (const sec of [0, 0.5, 1.5, 10, 100, 3600]) {
+    const want = Math.round(sec * 90000);
+    assert.equal(decodePTS(encodePTS(sec)), want, `pts ${sec}s`);
+  }
+  // 回归用例：这两个值在旧实现下都编码成 0
+  assert.notEqual(decodePTS(encodePTS(100)), decodePTS(encodePTS(101)));
+  assert.equal(decodePTS(encodePTS(100)), 9000000);
+});
+
+test('PCR 与 PTS 同时基且数值一致', () => {
+  const out = new TSMuxer().mux([
+    { data: Buffer.from([0, 0, 0, 1, 0x65, 1]), pts: 123.5, key: true }
+  ]);
+  // 第 3 个 188 包是首帧 PES，adaptation field 带 PCR
+  const pkt = out.subarray(376, 564);
+  assert.equal(pkt[3] & 0x30, 0x30, '应有 adaptation + payload');
+  assert.equal(pkt[4], 7);
+  assert.equal(pkt[5] & 0x10, 0x10, 'PCR flag 应置位');
+  const pcr = pkt[6] * 33554432 + pkt[7] * 131072 + pkt[8] * 512 + pkt[9] * 2 + (pkt[10] >> 7);
+  assert.equal(pcr, Math.round(123.5 * 90000));
+  // PES PTS 应与 PCR 一致
+  const ptsAt = pkt.indexOf(Buffer.from([0, 0, 1, 0xe0]));
+  assert.ok(ptsAt > 0, '应找到 PES 头');
+  assert.equal(decodePTS(pkt.subarray(ptsAt + 9, ptsAt + 14)), pcr);
+});

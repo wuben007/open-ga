@@ -352,6 +352,21 @@ func (s *Server) handleListStreams(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// 码率取 samples 表最近两个采样点的字节差 / 时间差。
+	// 告警引擎每 30s 写一次，界面据此显示 KB/s；此前未赋值，界面恒显示 0 B。
+	now := time.Now().UTC()
+	for name, st := range statuses {
+		samples, err := s.store.ListSamples(name, now.Add(-3*time.Minute))
+		if err != nil || len(samples) < 2 {
+			continue
+		}
+		a, b := samples[len(samples)-2], samples[len(samples)-1]
+		secs := float64(b.At - a.At) // At 是 Unix 秒
+		if secs > 0 && b.BytesRecv >= a.BytesRecv {
+			st.Rate = float64(b.BytesRecv-a.BytesRecv) / secs
+			statuses[name] = st
+		}
+	}
 	writeJSON(w, 200, map[string]any{"streams": streams, "statuses": statuses, "rtsp": s.rtspInfo()})
 }
 
