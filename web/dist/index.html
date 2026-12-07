@@ -55,6 +55,7 @@
         <strong>设备兼容性：</strong>局域网可达的 RTSP / ONVIF 设备直接接入；
         和目 CMCC-V1 等 P2P 摄像头可通过「和目接入」页的 bridge 间接转成 HLS 流。
       </div>
+      <div id="rtsp-warn" class="note" style="display:none"></div>
       <div id="streams-empty" class="empty" style="display:none">
         <h3>还没有流</h3>
         <p class="muted">点击「新增流」接入第一路摄像头。</p>
@@ -171,6 +172,30 @@
         <button class="btn" onclick="closeModal()">取消</button>
         <button class="btn primary" onclick="submitStream()">创建</button>
       </div>
+    </div>
+  </div>
+  <!-- 推流弹窗 -->
+  <div id="push-modal" class="modal" style="display:none">
+    <div class="modal-card wide">
+      <h2>推流到其他平台</h2>
+      <p class="muted small" id="push-stream-name"></p>
+      <div id="push-error" class="error"></div>
+      <label>推流地址（rtmp:// 或 rtmps://）<input id="push-url" placeholder="rtmp://push.example.com/live/你的推流码"></label>
+      <div class="row">
+        <button class="btn primary" onclick="addPush()">添加并开始推流</button>
+        <button class="btn" onclick="closePushModal()">关闭</button>
+      </div>
+      <div class="note small" style="margin-top:16px">
+        地址由平台给出（直播平台一般是「推流地址」+「推流码」拼起来）。推流走 RTMP，需要本机能访问外网。
+        <strong>不转码</strong>：源是 H.264 才推得出去；平台要求的分辨率/码率请在平台侧设置。
+      </div>
+      <div class="table-wrap" style="margin-top:8px">
+        <table>
+          <thead><tr><th>推流地址</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="push-body"></tbody>
+        </table>
+      </div>
+      <p class="muted small" id="push-empty" style="display:none;margin-top:12px">还没有推流目标。</p>
     </div>
   </div>
 </div>

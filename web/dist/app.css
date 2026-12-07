@@ -59,5 +59,6 @@ tr:last-child td { border-bottom: none; }
 .result.show { display: block; }
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; z-index: 100; }
 .modal-card { width: 440px; max-height: 90vh; overflow: auto; background: var(--surface); border-radius: 12px; padding: 24px; }
+.modal-card.wide { width: 720px; }
 .modal-card h2 { margin: 0 0 16px; font-size: 18px; }
 code { background: #f3f4f6; padding: 2px 5px; border-radius: 3px; font-size: 12px; }

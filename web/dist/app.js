@@ -2,6 +2,7 @@ const TOKEN_KEY = 'rg_token';
 let token = localStorage.getItem(TOKEN_KEY) || '';
 let plugins = [];
 let streamsCache = [];
+let rtspInfo = null;
 
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -176,36 +177,96 @@ function renderFields() {
   }).join('');
 }
 
+// RTSP 地址：优先给局域网地址（手机/其他电脑能直接拉），密码在界面打码，
+// 复制时用完整地址——不带账号密码时 VLC 会因为 401 直接打不开。
+function rtspURL(name) {
+  const tpl = (rtspInfo && ((rtspInfo.lan_urls && rtspInfo.lan_urls[0]) || rtspInfo.local_url)) || '';
+  const port = (rtspInfo && rtspInfo.port) || 8554;
+  const full = tpl ? tpl.replace('{name}', name) : `rtsp://127.0.0.1:${port}/${name}`;
+  const shown = full.replace(/\/\/([^:\/@]+):[^@\/]*@/, '//$1:****@');
+  return {full, shown};
+}
+
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); done(); }
+  catch (e) { alert('复制失败，请手动复制：' + text); }
+  document.body.removeChild(ta);
+}
+
+function copyURL(btn) {
+  const text = btn.getAttribute('data-copy') || '';
+  const done = () => {
+    const old = btn.textContent;
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
 async function loadStreams() {
   try {
     const d = await api('/api/streams');
     streamsCache = d.streams || [];
+    rtspInfo = d.rtsp || null;
     const statuses = d.statuses || {};
     const body = $('streams-body');
     $('streams-empty').style.display = streamsCache.length ? 'none' : 'block';
+    renderRTSPNotice();
     body.innerHTML = streamsCache.map(s => {
       const st = statuses[s.name] || {};
       let badge = '<span class="badge">未知</span>';
       if (st.online) badge = '<span class="badge online">在线</span>';
       else if (st.last_error) badge = '<span class="badge offline">错误</span>';
       else if (Object.keys(statuses).length) badge = '<span class="badge offline">离线</span>';
-      const url = `rtsp://&lt;RG&gt;:8554/${esc(s.name)}`;
+      const u = rtspURL(s.name);
       const rate = st.rate ? (st.rate/1024).toFixed(1)+' KB/s' : (st.bytes_recv||0)+' B';
       return `<tr>
         <td><strong>${esc(s.name)}</strong>${s.group_id?`<br><span class="muted small">${esc(s.group_id)}</span>`:''}</td>
         <td><code>${esc(s.plugin_type)}</code></td>
         <td>${badge}</td>
-        <td><code>${url}</code></td>
+        <td><code title="${esc(u.full)}">${esc(u.shown)}</code><br>
+            <button class="btn" data-copy="${esc(u.full)}" onclick="copyURL(this)">复制地址</button></td>
         <td>${rate}</td>
         <td>${st.consumers||0}</td>
         <td>
           <button class="btn" onclick="testStream('${esc(s.name)}')">诊断</button>
+          <button class="btn" onclick="openPush('${esc(s.name)}')">推流</button>
           <button class="btn" onclick="toggleStream('${esc(s.name)}',${s.enabled})">${s.enabled?'停用':'启用'}</button>
           <button class="btn danger" onclick="deleteStream('${esc(s.name)}')">删除</button>
         </td>
       </tr>`;
     }).join('');
   } catch(e) { logoutOnAuthError(e); }
+}
+
+function renderRTSPNotice() {
+  const el = $('rtsp-warn');
+  if (!el) return;
+  const tcp = `<br><strong>播放器必须用 TCP 传输：</strong>go2rtc 的 RTSP 服务不支持 UDP，
+    默认设置下 VLC 会先用 UDP 协商并收到 <code>461 Unsupported transport</code>，随后才回退到 TCP。
+    如果播放器不会自动回退，请在 VLC 里勾选「输入/编解码器 → RTP over RTSP (TCP)」，
+    或用命令行 <code>vlc --rtsp-tcp "地址"</code>。`;
+  if (!rtspInfo) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  if (rtspInfo.loopback_only) {
+    el.innerHTML = `<strong>RTSP 目前只监听本机（${esc(rtspInfo.bind)}:${esc(rtspInfo.port)}）：</strong>
+      同一台电脑上的 VLC 可以用 127.0.0.1 拉流，手机或其他电脑连不上。
+      需要局域网/外网订阅时，把 <code>config.json</code> 里的 <code>rtsp_bind</code> 改成
+      <code>0.0.0.0</code> 并重启 rg（地址里的账号密码会自动带进「复制地址」的结果）。` + tcp;
+  } else {
+    el.innerHTML = `<strong>RTSP 监听在 ${esc(rtspInfo.bind)}:${esc(rtspInfo.port)}</strong>，
+      局域网内用「复制地址」得到的完整地址即可拉流。` + tcp;
+  }
 }
 
 function showAddStream() { $('modal').style.display = 'flex'; showError($('modal-error'),''); }
@@ -243,6 +304,94 @@ async function deleteStream(name) {
     await api(`/api/streams/${encodeURIComponent(name)}`, {method:'DELETE'});
     await loadStreams();
   } catch(e) { alert(e.message); }
+}
+
+// ---- 推流到其他平台（RTMP/RTMPS） ----
+let pushStream = '';
+let pushTimer = null;
+const PUSH_STATE = {
+  pushing:    ['已推流', 'online'],
+  connecting: ['连接中', 'warn'],
+  retrying:   ['重连中', 'warn'],
+  error:      ['失败', 'offline'],
+  stopped:    ['已停止', '']
+};
+
+// 推流地址尾部通常是推流码，列表里打码，避免截图外泄；悬停可看全量
+function maskPush(u) {
+  const i = u.lastIndexOf('/');
+  const scheme = u.indexOf('://');
+  if (scheme < 0 || i <= scheme + 2) return u;
+  return u.slice(0, i + 1) + '****';
+}
+
+async function openPush(name) {
+  pushStream = name;
+  $('push-stream-name').textContent = '流：' + name;
+  $('push-url').value = '';
+  showError($('push-error'), '');
+  $('push-modal').style.display = 'flex';
+  await loadPush();
+  clearInterval(pushTimer);
+  // 推流状态由后台 goroutine 维护，弹窗开着时轮询刷新
+  pushTimer = setInterval(loadPush, 3000);
+}
+
+function closePushModal() {
+  $('push-modal').style.display = 'none';
+  clearInterval(pushTimer);
+  pushTimer = null;
+  pushStream = '';
+}
+
+async function loadPush() {
+  if (!pushStream) return;
+  try {
+    const d = await api(`/api/streams/${encodeURIComponent(pushStream)}/push`);
+    renderPush(d.targets || []);
+  } catch (e) { showError($('push-error'), e.message); }
+}
+
+function renderPush(list) {
+  $('push-empty').style.display = list.length ? 'none' : 'block';
+  $('push-body').innerHTML = list.map(t => {
+    const st = PUSH_STATE[t.state] || [t.state || '未知', ''];
+    const err = t.last_error ? `<br><span class="muted small">${esc(t.last_error)}</span>` : '';
+    return `<tr>
+      <td><code title="${esc(t.url)}">${esc(maskPush(t.url))}</code></td>
+      <td><span class="badge ${st[1]}">${st[0]}</span>${err}</td>
+      <td>
+        <button class="btn" onclick="togglePush(${t.id},${t.enabled})">${t.enabled ? '停止' : '启用'}</button>
+        <button class="btn danger" onclick="deletePush(${t.id})">删除</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function addPush() {
+  const url = $('push-url').value.trim();
+  if (!url) return showError($('push-error'), '请填写推流地址');
+  try {
+    await api(`/api/streams/${encodeURIComponent(pushStream)}/push`, {method:'POST', json:{url}});
+    $('push-url').value = '';
+    showError($('push-error'), '');
+    await loadPush();
+  } catch (e) { showError($('push-error'), e.message); }
+}
+
+async function togglePush(id, enabled) {
+  try {
+    await api(`/api/push/${id}`, {method:'PUT', json:{enabled:!enabled}});
+    await loadPush();
+  } catch (e) { showError($('push-error'), e.message); }
+}
+
+async function deletePush(id) {
+  if (!confirm('删除该推流目标？正在推的流会立即断开。')) return;
+  try {
+    await api(`/api/push/${id}`, {method:'DELETE'});
+    await loadPush();
+  } catch (e) { showError($('push-error'), e.message); }
 }
 
 async function doExport() {
