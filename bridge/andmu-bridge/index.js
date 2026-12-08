@@ -88,8 +88,10 @@ async function ensureEdge() {
     '--disable-background-timer-throttling',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
-    '--autoplay-policy=no-user-gesture-required',
-    '--mute-audio'
+    '--autoplay-policy=no-user-gesture-required'
+    // 注意：不要加 --mute-audio。该参数会让 AudioContext 的音频图静音，
+    // 导致 createMediaElementSource 抓到的 PCM 全 0（实测 peak=0）。
+    // 扬声器静音改在页面内用 GainNode(gain=0) 实现，不影响采集。
   ];
   if (cfg.headless) args.push('--headless=new', '--disable-gpu');
   args.push(HOME_URL);
@@ -216,15 +218,19 @@ const INJECT_EXPR = `(function(){
     });
 
     // ---------- 音频：MediaElementSource -> AAC ----------
-    // 注意：captureStream() 的音频轨道在 --mute-audio 下是静音的，
-    // 必须从 HTMLMediaElement 直接取（createMediaElementSource），实测有真实信号。
+    // 必须从 HTMLMediaElement 直接取（createMediaElementSource）。
+    // 关键：浏览器启动参数绝不能带 --mute-audio，否则音频图静音、抓到全 0 PCM。
+    // 扬声器外放用下面的 GainNode(gain=0) 静音，不影响采集。
     // WebCodecs 输出 raw AAC（无 ADTS 头），desc 是 AudioSpecificConfig，
     // Node 端会据此补 ADTS 头再封装进 TS。
-    var aenc=null, ac=null, amp=null, asrc=null, audioErr='', audioCfg=null;
+    var aenc=null, ac=null, amp=null, asrc=null, gain=null, audioErr='', audioCfg=null;
     try {
       ac = new AudioContext({ sampleRate: 48000 });
       asrc = ac.createMediaElementSource(v);
       amp = ac.createScriptProcessor(4096, 2, 2);
+      // 用 gain=0 静音扬声器：AudioContext 音频图仍正常渲染（采集有信号），
+      // 但输出到设备前被衰减为 0，不会外放声音。替代 --mute-audio。
+      gain = ac.createGain(); gain.gain.value = 0;
       aenc = new AudioEncoder({
         output: function(chunk, meta){
           var buf = new Uint8Array(chunk.byteLength);
@@ -258,7 +264,7 @@ const INJECT_EXPR = `(function(){
           aenc.encode(ad); ad.close();
         }catch(err){ audioErr = String(err); }
       };
-      asrc.connect(amp); amp.connect(ac.destination);
+      asrc.connect(amp); amp.connect(gain); gain.connect(ac.destination);
       audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:96000 };
     } catch(e){ audioErr = String(e); }
 
@@ -280,6 +286,7 @@ const INJECT_EXPR = `(function(){
         running=false;
         try{enc.close();}catch(e){}
         try{if(amp){amp.onaudioprocess=null;amp.disconnect();}}catch(e){}
+        try{if(gain)gain.disconnect();}catch(e){}
         try{if(asrc)asrc.disconnect();}catch(e){}
         try{if(aenc)aenc.close();}catch(e){}
         try{if(ac)ac.close();}catch(e){}
