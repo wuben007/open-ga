@@ -100,13 +100,14 @@ test('PES 头 header_data_length 只计 PTS，不夹带填充字节', () => {
 test('HLSWriter 生成播放列表并按序列滚动', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-hls-'));
   try {
+    // 分片跟随关键帧切分：每个 chunk 都是关键帧、间隔 2s，于是一片一帧。
     const w = new HLSWriter(dir, 'CMCC-V1/测试', 1, 3);
     const data = Buffer.from([0, 0, 0, 1, 0x65, 1, 2, 3]);
     for (let i = 0; i < 9; i++) w.push({ data, pts: i * 2, key: true });
-    assert.equal(w.sequence, 4);
+    assert.equal(w.sequence, 8);
     const list = fs.readFileSync(path.join(w.dir, 'index.m3u8'), 'utf8');
-    assert.match(list, /#EXT-X-MEDIA-SEQUENCE:1/);
-    assert.match(list, /seg-000003\.ts/);
+    assert.match(list, /#EXT-X-MEDIA-SEQUENCE:5/);
+    assert.match(list, /seg-000007\.ts/);
     assert.equal(fs.existsSync(path.join(w.dir, 'seg-000000.ts')), false);
     assert.equal(safeKey('a b/c'), 'a_b_c');
   } finally {

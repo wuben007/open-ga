@@ -21,6 +21,9 @@ function loadConfig() {
   if (file && fs.existsSync(file)) {
     cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
   }
+  const fps = Number(cfg.fps || 12);
+  // 分片长度（秒）。HLS 分片必须从关键帧起始，否则播放端无法独立解码。
+  const segmentSeconds = Number(cfg.segment_seconds || 1);
   return {
     listen: cfg.listen || '127.0.0.1:1985',
     edgeBin: cfg.edge_bin || cfg.edgeBin || '',
@@ -28,8 +31,14 @@ function loadConfig() {
     debugPort: Number(cfg.debug_port || 9223),
     hlsDir: cfg.hls_dir || path.join(process.cwd(), 'hls'),
     maxStreams: Number(cfg.max_streams || 8),
-    fps: Number(cfg.fps || 12),
-    keyframeEvery: Number(cfg.keyframe_every || 24),
+    fps,
+    segmentSeconds,
+    keepSegments: Number(cfg.keep_segments || 4),
+    bitrate: Number(cfg.bitrate || 1500000),
+    // 关键帧间隔必须与分片长度对齐：GOP 帧数 = fps × 分片秒数。
+    // 旧默认是固定 24 帧，在 12fps 下等于 2 秒 GOP，而分片只有 1 秒，
+    // 结果每个分片都从 P 帧开始，播放端必然黑屏/花屏到下一个 IDR。
+    keyframeEvery: Number(cfg.keyframe_every || Math.max(1, Math.round(fps * segmentSeconds))),
     refreshSeconds: Number(cfg.refresh_seconds || 240),
     headless: cfg.headless === true || process.env.ANDMU_BRIDGE_HEADLESS === '1',
     streams: Array.isArray(cfg.streams) ? cfg.streams : [],
@@ -214,7 +223,11 @@ const INJECT_EXPR = `(function(){
     });
     enc.configure({
       codec: 'avc1.42001f', width: v.videoWidth||1280, height: v.videoHeight||720,
-      bitrate: 1500000, framerate: fps, avc: { format: 'annexb' }
+      bitrate: BITRATE, framerate: fps,
+      // realtime 让编码器以「跟上实时」为目标，宁可降质量也不堆积帧队列，
+      // 默认的 quality 模式在软件编码吃紧时会攒帧，表现为延迟越来越大。
+      latencyMode: 'realtime',
+      avc: { format: 'annexb' }
     });
 
     // ---------- 音频：MediaElementSource -> AAC ----------
@@ -226,6 +239,10 @@ const INJECT_EXPR = `(function(){
     var aenc=null, ac=null, amp=null, asrc=null, gain=null, audioErr='', audioCfg=null;
     try {
       ac = new AudioContext({ sampleRate: 48000 });
+      // headless 容器里通常没有音频输出设备，AudioContext 会停在 suspended，
+      // 此时 ScriptProcessor 节点不会被拉取，onaudioprocess 永远不触发，
+      // 表现为「注入成功但 audio_frames=0」。这里主动 resume 一次。
+      if (ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
       asrc = ac.createMediaElementSource(v);
       amp = ac.createScriptProcessor(4096, 2, 2);
       // 用 gain=0 静音扬声器：AudioContext 音频图仍正常渲染（采集有信号），
@@ -268,17 +285,35 @@ const INJECT_EXPR = `(function(){
       audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:96000 };
     } catch(e){ audioErr = String(e); }
 
-    var n=0, running=true;
+    // 抓帧改用 requestVideoFrameCallback：跟着画面真正呈现的帧走。
+    // 原来用 setTimeout(1000/fps) 定时采样，与源帧率不对齐，会出现重复帧、
+    // 相位漂移，运动画面明显一顿一顿；定时器被抢占时还会成片丢帧。
+    // 源帧率一般高于目标帧率，所以按目标间隔节流，只在到点时编码一帧。
+    var n=0, running=true, lastEnc=0, nextAt=0, tick=0, prevAt=0;
+    var interval = Math.max(10, 1000/fps);
+    var useRVFC = typeof v.requestVideoFrameCallback === 'function';
     function pump(){
       if(!running) return;
+      var now = performance.now();
+      // tick = 源帧间隔。用它做半帧容差，否则「源 25fps 想采 12fps」时
+      // 简单比较 now-last>=interval 会被取整成 8.3fps，整整掉一档。
+      if(prevAt) tick = Math.min(120, Math.max(8, now - prevAt));
+      prevAt = now;
       try{
-        if(v.readyState>=2 && !v.paused){
-          var frame = new VideoFrame(v, {timestamp: Math.round(performance.now()*1000)});
+        if(v.readyState>=2 && !v.paused && now >= nextAt - tick/2){
+          // 目标时刻按 interval 累加，长期平均才能贴住目标帧率；
+          // 长时间停帧后不要追赶补帧，直接把基准拉回当前时刻。
+          if(lastEnc && now - lastEnc > interval*3) nextAt = now;
+          lastEnc = now;
+          nextAt += interval;
+          var frame = new VideoFrame(v, {timestamp: Math.round(now*1000)});
           enc.encode(frame, {keyFrame: (n++ % keyEvery)===0});
           frame.close();
         }
       }catch(e){}
-      setTimeout(pump, Math.max(10, Math.round(1000/fps)));
+      // 暂停/缓冲时 rVFC 不会再触发，必须退回定时器继续探测，否则永久停摆。
+      if(useRVFC && !v.paused) v.requestVideoFrameCallback(function(){ pump(); });
+      else setTimeout(pump, 50);
     }
     pump();
     window.__rgStreamer = {
@@ -293,12 +328,23 @@ const INJECT_EXPR = `(function(){
       }
     };
     return JSON.stringify({ok:true, w:v.videoWidth, h:v.videoHeight, codec:enc.codec,
-      audio: audioCfg, audioErr: audioErr});
+      fps: fps, keyEvery: keyEvery,
+      audio: audioCfg, audioErr: audioErr, audioState: ac ? ac.state : 'none',
+      rvfc: useRVFC});
   }catch(e){ return JSON.stringify({ok:false,err:e.message}); }
 })()`;
 
+// 模板占位符替换：按词边界匹配，避免把别的标识符里的同名子串一起替掉。
+function fillExpr(expr, values) {
+  return expr.replace(/\b(FPS|KEYEVERY|BITRATE)\b/g, k => String(values[k]));
+}
+
 async function attachPlayer(device) {
   const key = safeKey(device.mac || device.camId);
+  // 同一路重复 attach 会泄漏旧的标签页、CDP 连接、定时器和 HLSWriter：
+  // 多个 HLSWriter 写同一目录会互相删掉对方的分片，播放列表指向已删除的文件，
+  // 播放端收到 404 后断开重连，表现为「越用越卡、越用越断」。
+  if (state.streams.has(key)) await stopStream(key);
   let playerURL;
   const home = await openHomePage();
   try {
@@ -319,8 +365,9 @@ async function attachPlayer(device) {
   // go2rtc 的 HLS 读取器是从播放列表里最旧的分片开始顺序读的，
   // 保留窗口越大延迟越高。1 秒分片 + 保留 4 个 ≈ 2~3 秒延迟，
   // 同时留够余量，避免播放器偶尔落后一拍就撞上已删除的分片。
-  const writer = new HLSWriter(cfg.hlsDir, key, 1, 4);
-  const rec = { writer, client, targetId: target.id, device, status: 'starting', error: '', timer: null, lastFrame: 0 };
+  const writer = new HLSWriter(cfg.hlsDir, key, cfg.segmentSeconds, cfg.keepSegments);
+  const rec = { writer, client, targetId: target.id, device, status: 'starting', error: '',
+    timer: null, watchdog: null, audioErr: '', lastFrame: 0, createdAt: Date.now() };
   state.streams.set(key, rec);
 
   client.on('Runtime.bindingCalled', p => {
@@ -351,13 +398,19 @@ async function attachPlayer(device) {
     const cands = contexts.filter(c => (c.origin || '').includes('andmu') && c.auxData?.isDefault);
     for (const c of cands) {
       try {
-        const r = await client.evaluate(INJECT_EXPR
-          .replace('FPS', String(cfg.fps)).replace('KEYEVERY', String(cfg.keyframeEvery)), c.id);
+        const r = await client.evaluate(fillExpr(INJECT_EXPR, {
+          FPS: cfg.fps, KEYEVERY: cfg.keyframeEvery, BITRATE: cfg.bitrate
+        }), c.id);
         const info = typeof r === 'string' ? JSON.parse(r) : r;
         if (info?.ok) {
           injected = true;
+          rec.audioErr = info.audioErr || '';
           const aud = info.audio ? `${info.audio.codec}/${info.audio.sampleRate}Hz/${info.audio.channels}ch` : '不可用';
-          log(`[${key}] 编码注入成功 ${info.w}x${info.h} 视频H264 音频${aud}${info.audioErr ? ' (audioErr=' + info.audioErr + ')' : ''}`);
+          log(`[${key}] 编码注入成功 ${info.w}x${info.h} 视频H264 音频${aud}`
+            + `${info.audioErr ? ' (audioErr=' + info.audioErr + ')' : ''}`
+            + `${info.audioState && info.audioState !== 'running' ? ' (audioContext=' + info.audioState + ')' : ''}`
+            + ` 目标 ${info.fps}fps / 关键帧 ${info.keyEvery} 帧 / ${cfg.segmentSeconds}s 分片`
+            + `${info.rvfc ? ' [rVFC]' : ' [timer]'}`);
           break;
         }
       } catch { /* 继续轮询 */ }
@@ -373,17 +426,39 @@ async function attachPlayer(device) {
 
   // 播放器 URL 5 分钟过期，定期重建
   rec.timer = setInterval(async () => {
+    // 旧的定时器可能还活着（例如流已被替换），必须先确认自己仍是当前那一路，
+    // 否则会把新流停掉再建一条，刷新频率越滚越高。
+    if (state.streams.get(key) !== rec) return;
     log(`[${key}] 刷新播放器`);
     await stopStream(key);
     try { await attachPlayer(device); } catch (e) { log(`[${key}] 刷新失败`, e.message); }
   }, cfg.refreshSeconds * 1000);
   rec.timer.unref?.();
+
+  // 看门狗：URL 可能提前失效、页面可能卡死，只等 240 秒定时器会让画面长时间黑屏。
+  // 以「最近一帧的到达时间」为准，超过 8 秒没有新帧就重建采集。
+  rec.watchdog = setInterval(async () => {
+    if (state.streams.get(key) !== rec) return;
+    let reason = '';
+    if (rec.status === 'live') {
+      const age = rec.lastFrame ? Date.now() - rec.lastFrame : -1;
+      if (age > 8000) reason = `${Math.round(age / 1000)}s 未收到新帧`;
+    } else if (Date.now() - rec.createdAt > 90000) {
+      reason = `状态 ${rec.status} 持续超过 90s${rec.error ? `(${rec.error})` : ''}`;
+    }
+    if (!reason) return;
+    log(`[${key}] ${reason}，重建采集`);
+    await stopStream(key);
+    try { await attachPlayer(device); } catch (e) { log(`[${key}] 重建失败`, e.message); }
+  }, 5000);
+  rec.watchdog.unref?.();
 }
 
 async function stopStream(key) {
   const rec = state.streams.get(key);
   if (!rec) return;
   if (rec.timer) clearInterval(rec.timer);
+  if (rec.watchdog) clearInterval(rec.watchdog);
   try { await rec.client.evaluate('window.__rgStreamer && window.__rgStreamer.stop()'); } catch { /* ignore */ }
   rec.client.close();
   await closeTarget(cfg.debugPort, rec.targetId);
@@ -406,8 +481,15 @@ async function startAllInner() {
   if (!devices.length) throw new Error('没有在线设备可采集');
   const limit = cfg.maxStreams;
   for (const d of devices.slice(0, limit)) {
+    const key = safeKey(d.mac || d.camId);
+    const cur = state.streams.get(key);
+    // 已经在稳定采集的流不要去动它：重复 attach 会打断播放，也白白多占一份编码资源。
+    if (cur && cur.status === 'live' && cur.lastFrame && Date.now() - cur.lastFrame < 5000) {
+      log(`[${key}] 已在采集，跳过`);
+      continue;
+    }
     try { await attachPlayer(d); }
-    catch (e) { log(`[${safeKey(d.mac)}] 启动失败`, e.message); }
+    catch (e) { log(`[${key}] 启动失败`, e.message); }
   }
   if (devices.length > limit) log(`设备数 ${devices.length} 超过上限 ${limit}，仅采集前 ${limit} 路`);
 }
@@ -455,6 +537,7 @@ function startHTTP() {
         error: s.error,
         frames: s.writer.frames,
         audio_frames: s.writer.audioFrames,
+        audio_error: s.audioErr || '',
         last_frame_age: s.lastFrame ? Math.round((now - s.lastFrame) / 1000) : -1
       }));
       res.writeHead(200, { 'Content-Type': 'application/json' });
