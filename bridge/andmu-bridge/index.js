@@ -87,10 +87,22 @@ function findEdge(explicit) {
   throw new Error('未找到可用浏览器：发布包内应包含 chromium/ 目录；若使用源码运行请安装 Edge 或 Chrome');
 }
 
+// 清掉上一次异常退出留下的 profile 单实例锁。
+// 容器重建后 hostname（就是容器 ID）变了，锁文件里还记着旧容器的 hostname 与 pid，
+// Chromium 认定「profile 被另一台机器上的进程占用」，会直接退出（exit code 21），
+// 调试端口永远起不来，表现为「重启容器后再也取不到流」。
+// 只有调试端口没在监听（说明本机确实没有活着的实例）才会走到这里，删锁是安全的。
+function clearStaleProfileLock() {
+  for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try { fs.rmSync(path.join(cfg.userDataDir, name), { force: true }); } catch { /* ignore */ }
+  }
+}
+
 async function ensureEdge() {
   if (await waitDebugPort(cfg.debugPort, 800)) return;
   const bin = findEdge(cfg.edgeBin);
   fs.mkdirSync(cfg.userDataDir, { recursive: true });
+  clearStaleProfileLock();
   const args = [
     `--remote-debugging-port=${cfg.debugPort}`,
     `--user-data-dir=${cfg.userDataDir}`,
@@ -207,7 +219,7 @@ function selectDevices() {
 
 const INJECT_EXPR = `(function(){
   try{
-    if (window.__rgStreamer) return JSON.stringify({ok:true,msg:'already running'});
+    if (window.__rgStreamer) { try { window.__rgStreamer.stop(); } catch(e){} }
     var v = document.querySelector('video');
     if(!v) return JSON.stringify({ok:false,err:'no video'});
     if(v.readyState < 2) return JSON.stringify({ok:false,err:'video not ready rs='+v.readyState});
@@ -220,14 +232,30 @@ const INJECT_EXPR = `(function(){
       return btoa(s);
     }
 
+    // ---------- 回传：聚批发送 ----------
+    // 原来每帧一次 binding 调用，每秒十几到上百条 CDP 报文，每条都要过
+    // JSON.stringify + btoa，渲染进程主线程被拖住后 rVFC 直接停摆。
+    // 改成按大小/条数/时间聚批：正常码率下约每 50ms 一条报文。
+    var queue = [], qBytes = 0, flushT = 0, sentBatches = 0, sentItems = 0;
+    function flush(){
+      flushT = 0;
+      if(!queue.length) return;
+      var items = queue; queue = []; qBytes = 0;
+      sentBatches++; sentItems += items.length;
+      try { if(window.__rgPush) window.__rgPush(JSON.stringify({b: items})); } catch(e){}
+    }
+    function enqueue(item, size){
+      queue.push(item); qBytes += size;
+      if(qBytes >= 196608 || queue.length >= 48){ flush(); return; }
+      if(!flushT) flushT = setTimeout(flush, 50);
+    }
+
     // ---------- 视频：VideoFrame -> H.264 annexb ----------
     var enc = new VideoEncoder({
       output: function(chunk, meta){
         var buf = new Uint8Array(chunk.byteLength);
         chunk.copyTo(buf);
-        if(window.__rgPush) window.__rgPush(JSON.stringify({
-          type: 'v', b64: toB64(buf), ts: chunk.timestamp/1000000, key: chunk.type==='key'
-        }));
+        enqueue([0, toB64(buf), chunk.timestamp/1000000, chunk.type==='key'?1:0], buf.length);
         chunk.close();
       },
       error: function(e){ if(window.__rgPush) window.__rgPush(JSON.stringify({error:String(e)})); }
@@ -235,19 +263,13 @@ const INJECT_EXPR = `(function(){
     enc.configure({
       codec: 'avc1.42001f', width: v.videoWidth||1280, height: v.videoHeight||720,
       bitrate: BITRATE, framerate: fps,
-      // 必须用 realtime：容器里是 headless + --disable-gpu，编码器只能软件编码。
-      // quality 模式会为优化率失真攒帧，队列一积压就越来越慢，最终彻底卡住——
-      // 表现为「注入成功、推十几帧后再无新帧」，看门狗只能反复重建。
+      // 容器里是 headless + --disable-gpu，只能软件编码。这里用 realtime：
+      // quality 模式会为率失真优化攒帧，一旦输入超过实时吞吐就越来越慢直至卡死。
+      // 源码率本来就只有 300kbps 量级，两种模式的画面肉眼无差，稳定性优先。
+      // 抓帧节流由下面的 rVFC 泵 + encodeQueueSize 背压控制。
       latencyMode: 'realtime',
       avc: { format: 'annexb' }
     });
-    // 编码队列自保：软件编码（OpenH264）在 bEnableFrameSkip=0 时不会自动跳帧，
-    // 喂进去的帧一旦超过实时吞吐就只能排队，队列越排越长直至彻底卡住。
-    // 注意不要用 enc.state 做判断：编码器进入 closed/error 后若继续返回 true，
-    // 就会永久堵死出帧，宁可让它反复抛错也不要静默停摆。
-    function encBusy(){
-      try{ return enc.encodeQueueSize > 1; }catch(e){ return false; }
-    }
 
     // ---------- 音频：MediaElementSource -> AAC ----------
     // 必须从 HTMLMediaElement 直接取（createMediaElementSource）。
@@ -255,7 +277,18 @@ const INJECT_EXPR = `(function(){
     // 扬声器外放用下面的 GainNode(gain=0) 静音，不影响采集。
     // WebCodecs 输出 raw AAC（无 ADTS 头），desc 是 AudioSpecificConfig，
     // Node 端会据此补 ADTS 头再封装进 TS。
+    //
+    // 【坑】开源 Chromium 不带 AAC 编码器，AudioEncoder.isConfigSupported 直接返回
+    // false，configure 之后编码器立刻进入 closed 状态，每次 encode 都抛
+    // "Cannot call 'encode' on a closed codec" —— 只在日志里表现为 audio_frames=0。
+    // 上层会先探测能力再把 AUDIO 传进来，不支持就不建编码器。
+    //
+    // 但注意：即使不编音频，这条音频图也必须保留。createMediaElementSource 会把
+    // 元素的声音从「默认输出设备」接管到音频图里；一旦不接管，声音就去开容器里
+    // 那个假声卡（pcm null 没有时钟），媒体管线被拖住，video 直接 paused、只偶尔
+    // 蹦一帧——实测去掉这层后帧率从 12fps 掉到 0.3fps。
     var aenc=null, ac=null, amp=null, asrc=null, gain=null, audioErr='', audioCfg=null;
+    var audioHits=0, audioEncoded=0;
     try {
       ac = new AudioContext({ sampleRate: 48000 });
       // headless 容器里通常没有音频输出设备，AudioContext 会停在 suspended，
@@ -267,7 +300,7 @@ const INJECT_EXPR = `(function(){
       // 用 gain=0 静音扬声器：AudioContext 音频图仍正常渲染（采集有信号），
       // 但输出到设备前被衰减为 0，不会外放声音。替代 --mute-audio。
       gain = ac.createGain(); gain.gain.value = 0;
-      aenc = new AudioEncoder({
+      if (AUDIO) aenc = new AudioEncoder({
         output: function(chunk, meta){
           var buf = new Uint8Array(chunk.byteLength);
           chunk.copyTo(buf);
@@ -277,16 +310,16 @@ const INJECT_EXPR = `(function(){
             var ds=''; for(var j=0;j<dd.length;j++) ds+=String.fromCharCode(dd[j]);
             desc=btoa(ds);
           }
-          if(window.__rgPush) window.__rgPush(JSON.stringify({
-            type: 'a', b64: toB64(buf), ts: chunk.timestamp/1000000,
-            dur: (chunk.duration||0)/1000000, desc: desc
-          }));
+          if(window.__rgPush) enqueue([1, toB64(buf), chunk.timestamp/1000000,
+            (chunk.duration||0)/1000000, desc], buf.length);
           chunk.close();
         },
         error: function(e){ audioErr = String(e); }
       });
-      aenc.configure({ codec:'mp4a.40.2', sampleRate:48000, numberOfChannels:2, bitrate:128000 });
+      if (AUDIO) aenc.configure({ codec:'mp4a.40.2', sampleRate:48000, numberOfChannels:2, bitrate:128000 });
       amp.onaudioprocess = function(e){
+        audioHits++;
+        if(!AUDIO) return;   // 不支持 AAC 时音频图只当「哑负载」，不编不传
         if(e.inputBuffer.numberOfChannels < 1) return;
         var L = e.inputBuffer.getChannelData(0);
         var R = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : L;
@@ -297,21 +330,32 @@ const INJECT_EXPR = `(function(){
             format:'f32-planar', sampleRate:48000, numberOfFrames:L.length,
             numberOfChannels:2, timestamp: Math.round(performance.now()*1000), data:planar
           });
-          aenc.encode(ad); ad.close();
+          aenc.encode(ad); ad.close(); audioEncoded++;
         }catch(err){ audioErr = String(err); }
       };
       asrc.connect(amp); amp.connect(gain); gain.connect(ac.destination);
-      audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:128000 };
+      if (AUDIO) audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:128000 };
     } catch(e){ audioErr = String(e); }
+    if (!AUDIO && !audioErr) audioErr = '当前 Chromium 未内置 AAC 编码器，已跳过音频（视频正常）';
+    // 音频可能因为源「没有音轨/暂时静音」而一直不出帧，把 ac 拉起来再试一次
+    if (ac && ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
 
     // 抓帧改用 requestVideoFrameCallback：跟着画面真正呈现的帧走。
     // 原来用 setTimeout(1000/fps) 定时采样，与源帧率不对齐，会出现重复帧、
     // 相位漂移，运动画面明显一顿一顿；定时器被抢占时还会成片丢帧。
-    // 源帧率一般高于目标帧率，所以按目标间隔节流，只在到点时编码一帧。
-    var n=0, running=true, lastEnc=0, nextAt=0, tick=0, prevAt=0;
+    //
+    // 【关键修复】旧实现是「pump() 里无条件再 arm 一次 rVFC」，而心跳兜底也会
+    // 直接调 pump()，于是每触发一次兜底就多出一条 rVFC 续链，链数指数增长。
+    // 实测 1 秒内调用了 153 次 encode（目标只有 12 次），瞬间把 CDP 通道打满：
+    // 渲染主线程忙着 JSON.stringify/btoa 上百条报文 -> rVFC 停摆 -> 看门狗重建
+    // -> 又一轮暴涨，这就是「视频流老是断、越重建越糟」的根因。
+    // 现在用 chain 令牌保证任意时刻只有一条存活链，过期回调一律丢弃。
+    var n=0, running=true, lastEnc=0, nextAt=0, tick=1000/fps, prevAt=0, skipped=0;
+    var lastPlayTry = 0;
     var interval = Math.max(10, 1000/fps);
     var useRVFC = typeof v.requestVideoFrameCallback === 'function';
-    var armed=false, lastPump=0;
+    var chain = 0, fbT = 0;
+
     // 播放器 SDK 在断流重连时会重建 video / 重建播放器 iframe，
     // 注入持有的旧元素随即失效（isConnected=false、readyState=0），
     // 而本地 document 里也找不到新元素 —— 泵还在跑却永远 encode 不出帧，
@@ -339,9 +383,10 @@ const INJECT_EXPR = `(function(){
       }catch(e){}
       return null;
     }
-    function pump(){
-      if(!running) return;
-      armed=false; lastPump=performance.now();
+
+    function step(tok){
+      if(!running || tok !== chain) return;   // 过期链：直接丢弃，绝不再续链
+      clearTimeout(fbT); fbT = 0;
       var now = performance.now();
       // 元素失效就重新绑定，否则页面重连后永久停帧
       if(!v || !v.isConnected || (v.readyState === 0 && v.currentTime === 0)){
@@ -350,44 +395,69 @@ const INJECT_EXPR = `(function(){
       }
       // tick = 源帧间隔。用它做半帧容差，否则「源 25fps 想采 12fps」时
       // 简单比较 now-last>=interval 会被取整成 8.3fps，整整掉一档。
-      if(prevAt) tick = Math.min(120, Math.max(8, now - prevAt));
+      if(prevAt) tick = Math.min(200, Math.max(4, now - prevAt));
       prevAt = now;
       try{
-        // 严格按「距上次编码是否够一个目标间隔」来喂帧。
-        // 原来用 nextAt - tick/2 的浮动阈值，源帧率高于目标时会被连续满足，
-        // 实测喂到 22.7fps（目标 12fps），编码器不跳帧 → 队列积压 → 卡死。
-        if(v.readyState>=2 && !v.paused && (now - lastEnc) >= interval*0.9 && !encBusy()){
+        if(v.readyState>=2 && !v.paused){
+          if(!nextAt) nextAt = now;
           // 目标时刻按 interval 累加，长期平均才能贴住目标帧率；
           // 长时间停帧后不要追赶补帧，直接把基准拉回当前时刻。
-          if(lastEnc && now - lastEnc > interval*3) nextAt = now;
-          lastEnc = now;
-          nextAt += interval;
-          var frame = new VideoFrame(v, {timestamp: Math.round(now*1000)});
-          enc.encode(frame, {keyFrame: (n++ % keyEvery)===0});
-          frame.close();
+          if(now - nextAt > interval*3) nextAt = now;
+          if(now >= nextAt - tick/2){
+            nextAt += interval;
+            // 编码器积压时丢帧，不排队。software OpenH264 的 encodeQueueSize
+            // 一旦涨起来就再也追不上，最后表现为「帧到了但久不出分片」。
+            if(enc.encodeQueueSize <= 2){
+              lastEnc = now;
+              var frame = new VideoFrame(v, {timestamp: Math.round(now*1000)});
+              enc.encode(frame, {keyFrame: (n++ % keyEvery)===0});
+              frame.close();
+            } else skipped++;
+          }
+        } else if(v.paused && now - lastPlayTry > 2000){
+          // 播放器会自己暂停（缓冲耗尽、切源、HLS 窗口滚动），不主动拉一把就一直黑屏。
+          // 每 2 秒试一次 play()，仍然不行就交给看门狗软重启/整页重建。
+          lastPlayTry = now;
+          try { v.play(); } catch(e){}
         }
       }catch(e){}
-      // 暂停/缓冲时 rVFC 不会再触发，必须退回定时器继续探测，否则永久停摆。
-      if(useRVFC && !v.paused){ armed=true; v.requestVideoFrameCallback(function(){ pump(); }); }
-      else setTimeout(pump, 50);
+      arm();
     }
-    pump();
-    // 心跳兜底：标签页被压到后台时 rVFC/rAF 会成段停摆（实测 1.5s 只回调 1 次），
-    // 只靠回调续链会让泵永久停摆，表现为「注入成功但只出十几帧」。
-    var hb = setInterval(function(){
+
+    function arm(){
       if(!running) return;
-      if(armed && performance.now() - lastPump > 600){ armed=false; pump(); }
-    }, 400);
+      var tok = ++chain;
+      if(useRVFC && !v.paused) v.requestVideoFrameCallback(function(){ step(tok); });
+      else setTimeout(function(){ step(tok); }, 50);
+      // 兜底：标签页被压到后台时 rVFC 会成段停摆（实测 1.5s 只回调 1 次），
+      // 只靠回调续链会让泵永久停摆，表现为「注入成功但只出十几帧」。
+      // 注意这里只是让当前这条链提前走一步，不会新增链。
+      fbT = setTimeout(function(){ if(tok === chain) step(tok); }, 700);
+    }
+    arm();
+
     window.__rgStreamer = {
       stop: function(){
-        running=false;
-        try{clearInterval(hb);}catch(e){}
+        running=false; chain++;
+        try{clearTimeout(fbT);}catch(e){}
+        try{clearTimeout(flushT);}catch(e){}
+        try{flush();}catch(e){}
         try{enc.close();}catch(e){}
         try{if(amp){amp.onaudioprocess=null;amp.disconnect();}}catch(e){}
         try{if(gain)gain.disconnect();}catch(e){}
         try{if(asrc)asrc.disconnect();}catch(e){}
         try{if(aenc)aenc.close();}catch(e){}
         try{if(ac)ac.close();}catch(e){}
+      },
+      // 诊断用：外部可以读数确认「泵是否还在正常节奏上」
+      stat: function(){
+        return { running: running, chains: chain, frames: n, skipped: skipped,
+          queueSize: enc.encodeQueueSize, batches: sentBatches, items: sentItems,
+          queued: queue.length, rs: v.readyState, paused: v.paused,
+          ct: Math.round(v.currentTime*100)/100,
+          audioHits: audioHits, audioEncoded: audioEncoded,
+          audioErr: audioErr, audioState: ac ? ac.state : 'none',
+          muted: v.muted, volume: v.volume };
       }
     };
     return JSON.stringify({ok:true, w:v.videoWidth, h:v.videoHeight, codec:enc.codec,
@@ -399,7 +469,24 @@ const INJECT_EXPR = `(function(){
 
 // 模板占位符替换：按词边界匹配，避免把别的标识符里的同名子串一起替掉。
 function fillExpr(expr, values) {
-  return expr.replace(/\b(FPS|KEYEVERY|BITRATE)\b/g, k => String(values[k]));
+  return expr.replace(/\b(FPS|KEYEVERY|BITRATE|AUDIO)\b/g, k => String(values[k]));
+}
+
+// 探测当前浏览器能否用 WebCodecs 编 AAC。开源 Chromium 不带 AAC 编码器，
+// 这个探测结果是 0，音频链路直接跳过，省得每帧都报 closed codec。
+let aacSupported = null;
+async function probeAac(client, contextId) {
+  if (aacSupported !== null) return aacSupported;
+  try {
+    const r = await client.evaluate(`AudioEncoder.isConfigSupported(
+      {codec:'mp4a.40.2', sampleRate:48000, numberOfChannels:2, bitrate:128000}
+    ).then(x => !!x.supported).catch(() => false)`, contextId);
+    aacSupported = r === true;
+  } catch {
+    aacSupported = false;
+  }
+  if (!aacSupported) log('提示：当前 Chromium 不支持 AAC 编码，本次采集只推视频（无音频）');
+  return aacSupported;
 }
 
 // 关闭历史遗留的播放器标签页：headless 下同一浏览器只有「前台」标签页能出帧，
@@ -413,6 +500,85 @@ async function closeStalePlayerTabs(keepId) {
       await closeTarget(cfg.debugPort, t.id);
     }
   } catch { /* ignore */ }
+}
+
+// 把一条帧记录写进 HLS 写入器。数组格式见 INJECT_EXPR 里的 enqueue()：
+//   视频 [0, b64, ts, key?1:0]   音频 [1, b64, ts, dur, desc]
+function pushItem(rec, it) {
+  if (!Array.isArray(it) || !it[1]) return;
+  const buf = Buffer.from(it[1], 'base64');
+  const pts = Number(it[2]) || Date.now() / 1000;
+  if (it[0] === 1) {
+    // AAC 音频帧：desc 是首个 chunk 携带的 AudioSpecificConfig
+    rec.writer.pushAudio({
+      data: buf, pts, dur: Number(it[3]) || 0.021333,
+      desc: it[4] ? Buffer.from(it[4], 'base64') : null
+    });
+  } else {
+    rec.writer.push({ data: buf, pts, key: it[3] === 1 || it[3] === true });
+  }
+}
+
+// 在播放器页的各个执行上下文里寻找 video 并注入编码器。
+async function injectEncoder(client, contexts, tries = 90) {
+  for (let i = 0; i < tries; i++) {
+    const cands = contexts.filter(c => (c.origin || '').includes('andmu') && c.auxData?.isDefault);
+    for (const c of cands) {
+      try {
+        const audio = await probeAac(client, c.id);
+        const r = await client.evaluate(fillExpr(INJECT_EXPR, {
+          FPS: cfg.fps, KEYEVERY: cfg.keyframeEvery, BITRATE: cfg.bitrate,
+          AUDIO: audio ? 1 : 0
+        }), c.id);
+        const info = typeof r === 'string' ? JSON.parse(r) : r;
+        if (info?.ok) return { ok: true, info };
+      } catch { /* 上下文可能已销毁，继续轮询 */ }
+    }
+    if (i < tries - 1) await new Promise(r => setTimeout(r, 1000));
+  }
+  return { ok: false };
+}
+
+// 抓帧泵挂在播放器 iframe 的执行上下文里，主上下文取不到。
+// 逐个上下文试，返回第一个非空结果（诊断读数、泵状态都靠它）。
+async function evalInStreamer(rec, expr) {
+  if (!rec.client || rec.client.closed) return null;
+  for (const c of rec.contexts || []) {
+    try {
+      const r = await rec.client.evaluate(expr, c.id);
+      if (r !== null && r !== undefined && r !== 'null') return r;
+    } catch { /* 上下文可能已销毁 */ }
+  }
+  return null;
+}
+
+// 软重启：不重新申请票据、不新建标签页，只在现有播放器页里重新注入编码器。
+// 绝大多数「没帧」是标签页被判到后台、抓帧泵停摆导致的，页面和播放器本身还活着；
+// 这时直接重建整页要去 videoteam 重新申请播放器票据（该接口有 000001 限频），
+// 越重建越申请不到，形成「重建风暴」。软重启把这条路径切断。
+async function softRestart(key) {
+  const rec = state.streams.get(key);
+  if (!rec || !rec.client || rec.client.closed) return false;
+  const c = rec.client;
+  try { await c.send('Page.bringToFront'); } catch { /* ignore */ }
+  // 停掉旧泵（如果有），再重新注入
+  try { await c.evaluate('window.__rgStreamer && window.__rgStreamer.stop()'); } catch { /* ignore */ }
+  // 页面里 video 暂停了就点一下播放，恢复解码
+  try {
+    await c.evaluate(`(function(){var v=document.querySelector('video');
+      if(!v) return 'no';
+      if(v.paused){ try{ v.play(); }catch(e){} }
+      return JSON.stringify({rs:v.readyState, paused:v.paused});})()`);
+  } catch { /* ignore */ }
+  const before = rec.lastFrame;
+  const r = await injectEncoder(c, rec.contexts || [], 4);
+  if (!r.ok) return false;
+  // 给 2.5 秒看是否真的有帧回来，没有就算失败
+  for (let i = 0; i < 5; i++) {
+    await new Promise(res => setTimeout(res, 500));
+    if (rec.lastFrame > before) return true;
+  }
+  return false;
 }
 
 async function attachPlayer(device) {
@@ -448,58 +614,46 @@ async function attachPlayer(device) {
   // 同时留够余量，避免播放器偶尔落后一拍就撞上已删除的分片。
   const writer = new HLSWriter(cfg.hlsDir, key, cfg.segmentSeconds, cfg.keepSegments);
   const rec = { writer, client, targetId: target.id, device, status: 'starting', error: '',
-    timer: null, watchdog: null, audioErr: '', lastFrame: 0, createdAt: Date.now() };
+    timer: null, watchdog: null, audioErr: '', lastFrame: 0, createdAt: Date.now(),
+    contexts, restarts: 0, lastRestartAt: 0, recovering: false };
   state.streams.set(key, rec);
 
   client.on('Runtime.bindingCalled', p => {
     if (p.name !== '__rgPush') return;
+    let m;
+    try { m = JSON.parse(p.payload); } catch (e) { rec.error = e.message; return; }
+    if (m.error) { rec.error = m.error; return; }
     try {
-      const m = JSON.parse(p.payload);
-      if (m.error) { rec.error = m.error; return; }
-      rec.lastFrame = Date.now();
-      const buf = Buffer.from(m.b64, 'base64');
-      if (m.type === 'a') {
-        // AAC 音频帧：desc 是首个 chunk 携带的 AudioSpecificConfig
-        writer.pushAudio({
-          data: buf, pts: m.ts || Date.now() / 1000,
-          dur: m.dur || 0.021333,
-          desc: m.desc ? Buffer.from(m.desc, 'base64') : null
-        });
-      } else {
-        // H.264 视频帧（缺省 type 兼容旧版插件）
-        writer.push({ data: buf, pts: m.ts || Date.now() / 1000, key: !!m.key });
+      // 新格式：{b:[[0|1, b64, ts, key?, dur?, desc?], ...]}，一条报文带一批帧
+      if (Array.isArray(m.b)) {
+        for (const it of m.b) pushItem(rec, it);
+        if (m.b.length) { rec.lastFrame = Date.now(); rec.status = 'live'; }
+        return;
       }
-      rec.status = 'live';
+      // 兼容旧格式（单帧）
+      if (m.b64) {
+        pushItem(rec, m.type === 'a'
+          ? [1, m.b64, m.ts, m.dur, m.desc]
+          : [0, m.b64, m.ts, m.key ? 1 : 0]);
+        rec.lastFrame = Date.now();
+        rec.status = 'live';
+      }
     } catch (e) { rec.error = e.message; }
   });
 
   // 等待 iframe 内 video 就绪并注入编码器
-  let injected = false;
-  for (let i = 0; i < 90; i++) {
-    const cands = contexts.filter(c => (c.origin || '').includes('andmu') && c.auxData?.isDefault);
-    for (const c of cands) {
-      try {
-        const r = await client.evaluate(fillExpr(INJECT_EXPR, {
-          FPS: cfg.fps, KEYEVERY: cfg.keyframeEvery, BITRATE: cfg.bitrate
-        }), c.id);
-        const info = typeof r === 'string' ? JSON.parse(r) : r;
-        if (info?.ok) {
-          injected = true;
-          rec.audioErr = info.audioErr || '';
-          const aud = info.audio ? `${info.audio.codec}/${info.audio.sampleRate}Hz/${info.audio.channels}ch` : '不可用';
-          log(`[${key}] 编码注入成功 ${info.w}x${info.h} 视频H264 音频${aud}`
-            + `${info.audioErr ? ' (audioErr=' + info.audioErr + ')' : ''}`
-            + `${info.audioState && info.audioState !== 'running' ? ' (audioContext=' + info.audioState + ')' : ''}`
-            + ` 目标 ${info.fps}fps / 关键帧 ${info.keyEvery} 帧 / ${cfg.segmentSeconds}s 分片`
-            + `${info.rvfc ? ' [rVFC]' : ' [timer]'}`);
-          break;
-        }
-      } catch { /* 继续轮询 */ }
-    }
-    if (injected) break;
-    await new Promise(r => setTimeout(r, 1000));
-  }
-  if (!injected) {
+  const r0 = await injectEncoder(client, contexts, 90);
+  const injected = r0.ok;
+  if (injected) {
+    const info = r0.info;
+    rec.audioErr = info.audioErr || '';
+    const aud = info.audio ? `${info.audio.codec}/${info.audio.sampleRate}Hz/${info.audio.channels}ch` : '不可用';
+    log(`[${key}] 编码注入成功 ${info.w}x${info.h} 视频H264 音频${aud}`
+      + `${info.audioErr ? ' (audioErr=' + info.audioErr + ')' : ''}`
+      + `${info.audioState && info.audioState !== 'running' ? ' (audioContext=' + info.audioState + ')' : ''}`
+      + ` 目标 ${info.fps}fps / 关键帧 ${info.keyEvery} 帧 / ${cfg.segmentSeconds}s 分片`
+      + `${info.rvfc ? ' [rVFC]' : ' [timer]'}`);
+  } else {
     rec.status = 'error';
     rec.error = '未能在播放器 iframe 中定位可用 video';
     log(`[${key}]`, rec.error);
@@ -520,20 +674,46 @@ async function attachPlayer(device) {
   rec.timer.unref?.();
 
   // 看门狗：URL 可能提前失效、页面可能卡死，只等 240 秒定时器会让画面长时间黑屏。
-  // 以「最近一帧的到达时间」为准，超过 8 秒没有新帧就重建采集。
+  // 策略改成三级：软重启 -> 退避 -> 整页重建，避免「重建风暴」。
   rec.watchdog = setInterval(async () => {
     if (state.streams.get(key) !== rec) return;
+    if (rec.recovering) return;   // 上一轮恢复还没跑完，别叠加重建
+    const now = Date.now();
     let reason = '';
     if (rec.status === 'live') {
-      const age = rec.lastFrame ? Date.now() - rec.lastFrame : -1;
-      if (age > 8000) reason = `${Math.round(age / 1000)}s 未收到新帧`;
-    } else if (Date.now() - rec.createdAt > 90000) {
+      // 阈值 15s：编码+聚批+分片落盘本身有 1~3s 抖动，8s 太敏感，
+      // 会把「只是慢了一拍」误判成断流，于是自激重建。
+      const age = rec.lastFrame ? now - rec.lastFrame : -1;
+      if (age > 15000) reason = `${Math.round(age / 1000)}s 未收到新帧`;
+    } else if (now - rec.createdAt > 90000) {
       reason = `状态 ${rec.status} 持续超过 90s${rec.error ? `(${rec.error})` : ''}`;
     }
     if (!reason) return;
-    log(`[${key}] ${reason}，重建采集`);
-    await stopStream(key);
-    try { await attachPlayer(device); } catch (e) { log(`[${key}] 重建失败`, e.message); }
+
+    // 连续重建说明多半是上游限频（videoteam 返回 000001）或网络抖动，
+    // 猛烈重建只会把限频打得更死。第 4 次起按 10s/20s/40s/80s… 指数退避。
+    const gap = rec.restarts <= 3 ? 0 : Math.min(180000, 10000 * Math.pow(2, rec.restarts - 4));
+    if (gap && now - rec.lastRestartAt < gap) {
+      log(`[${key}] ${reason}，重建退避中（${Math.round((now - rec.lastRestartAt) / 1000)}s/${Math.round(gap / 1000)}s）`);
+      return;
+    }
+    rec.recovering = true;
+    try {
+      log(`[${key}] ${reason}，先尝试软重启（不重申请票据）`);
+      if (await softRestart(key)) {
+        rec.status = 'live';
+        rec.error = '';
+        log(`[${key}] 软重启恢复出帧`);
+        return;
+      }
+      rec.restarts++;
+      rec.lastRestartAt = Date.now();
+      log(`[${key}] 软重启无效，整页重建（第 ${rec.restarts} 次）`);
+      await stopStream(key);
+      try { await attachPlayer(device); } catch (e) { log(`[${key}] 重建失败`, e.message); }
+    } finally {
+      rec.recovering = false;
+    }
   }, 5000);
   rec.watchdog.unref?.();
 
@@ -541,6 +721,10 @@ async function attachPlayer(device) {
   // 每 5 秒把播放器页置前一次，成本极低，能挡住绝大多数「跑到一半没帧」。
   rec.frontTimer = setInterval(() => {
     if (state.streams.get(key) !== rec) return;
+    // 顺手把泵的计数记下来，出问题时能一眼看出是「泵停了」还是「泵在跑但没数据」
+    evalInStreamer(rec, 'JSON.stringify(window.__rgStreamer && window.__rgStreamer.stat ? window.__rgStreamer.stat() : null)')
+      .then(s => { if (s) { try { rec.pumpStat = JSON.parse(s); } catch { rec.pumpStat = s; } } })
+      .catch(() => {});
     client.send('Page.bringToFront').catch(() => {});
   }, 5000);
   rec.frontTimer.unref?.();
@@ -631,6 +815,9 @@ function startHTTP() {
         frames: s.writer.frames,
         audio_frames: s.writer.audioFrames,
         audio_error: s.audioErr || '',
+        restarts: s.restarts,
+        segments: s.writer.sequence,
+        pump: s.pumpStat || null,
         last_frame_age: s.lastFrame ? Math.round((now - s.lastFrame) / 1000) : -1
       }));
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -690,12 +877,6 @@ async function main() {
     log('启动采集失败（服务继续运行）', e.message);
   }
 }
-
-// 桥接是长跑进程：任何一处未捕获异常/未处理拒绝都会让 Node 直接退出，
-// 表现为「插件未运行，已由巡检重新拉起」反复重启，采集刚要稳定就被掐断。
-// 这里兜住并记录，宁可带伤继续跑也不要整进程崩掉。
-process.on('uncaughtException', e => log('未捕获异常（保持运行）:', (e && e.stack) || String(e)));
-process.on('unhandledRejection', e => log('未处理拒绝（保持运行）:', (e && e.stack) || String(e)));
 
 process.on('SIGINT', async () => {
   for (const key of [...state.streams.keys()]) await stopStream(key);
