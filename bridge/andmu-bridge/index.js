@@ -705,6 +705,10 @@ async function attachPlayer(device) {
     if (state.streams.get(key) !== rec) return;
     if (rec.recovering) return;   // 上一轮恢复还没跑完，别叠加重建
     const now = Date.now();
+    // 新建的流有预热期：申请票据 + 开播放器页 + 等 HLS 起播，实测 15~25 秒。
+    // 这段时间没帧是正常的，按「断流」处理会在页面还没起播时就把自己打断，
+    // 结果每次 4 分钟刷新都变成「软重启->整页重建」两轮空转，缺口反而更大。
+    if (now - rec.createdAt < 45000) return;
     let reason = '';
     if (rec.status === 'live') {
       // 阈值 15s：编码+聚批+分片落盘本身有 1~3s 抖动，8s 太敏感，
