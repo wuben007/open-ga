@@ -32,6 +32,12 @@ class HLSWriter {
       if (m) next = Math.max(next, Number(m[1]) + 1);
     }
     this.sequence = next;
+    // 清理游标同样要从当前序号起，不能从 0 开始。
+    // 长时间运行后序号能到几千（每秒一片），重建时新对象若从 0 扫起，
+    // 第一次 flush 会白跑几千次 unlink —— 实测阻塞事件循环 6~8 秒，
+    // 父进程 3 秒健康检查直接超时，判定插件死了就 SIGTERM + 退避 2 分钟，
+    // 表现为「每 4 分钟刷新后整条流消失」。从 next 起扫只有 0~1 次系统调用。
+    this.gcUntil = next;
   }
 
   _push(chunk, isAudio) {
