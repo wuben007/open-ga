@@ -34,7 +34,11 @@ function loadConfig() {
     fps,
     segmentSeconds,
     keepSegments: Number(cfg.keep_segments || 4),
-    bitrate: Number(cfg.bitrate || 1500000),
+    // 清晰度优先：不再按「够用就好」压码率，而是把目标码率开到远高于源画面
+    // 实际所需（640x360@12fps 约 8Mbps ≈ 2.9 bit/px），编码器基本按近乎无损
+    // 的 QP 出帧，二次编码几乎不损失细节——「抓到的多少就推多少」。
+    // 若带宽/CPU 吃紧，可在 andmu-bridge.json 里用 "bitrate" 覆盖。
+    bitrate: Number(cfg.bitrate || 8000000),
     // 关键帧间隔必须与分片长度对齐：GOP 帧数 = fps × 分片秒数。
     // 旧默认是固定 24 帧，在 12fps 下等于 2 秒 GOP，而分片只有 1 秒，
     // 结果每个分片都从 P 帧开始，播放端必然黑屏/花屏到下一个 IDR。
@@ -224,9 +228,10 @@ const INJECT_EXPR = `(function(){
     enc.configure({
       codec: 'avc1.42001f', width: v.videoWidth||1280, height: v.videoHeight||720,
       bitrate: BITRATE, framerate: fps,
-      // realtime 让编码器以「跟上实时」为目标，宁可降质量也不堆积帧队列，
-      // 默认的 quality 模式在软件编码吃紧时会攒帧，表现为延迟越来越大。
-      latencyMode: 'realtime',
+      // 清晰度优先用 quality 模式：编码器为每帧做更充分的率失真优化，
+      // 不为了「不掉队」而主动降质。软件编码下 640x360@12fps 开销很小，
+      // 不会因此堆积帧；抓帧节流由下面的 rVFC 泵控制，帧率不受影响。
+      latencyMode: 'quality',
       avc: { format: 'annexb' }
     });
 
@@ -266,7 +271,7 @@ const INJECT_EXPR = `(function(){
         },
         error: function(e){ audioErr = String(e); }
       });
-      aenc.configure({ codec:'mp4a.40.2', sampleRate:48000, numberOfChannels:2, bitrate:96000 });
+      aenc.configure({ codec:'mp4a.40.2', sampleRate:48000, numberOfChannels:2, bitrate:128000 });
       amp.onaudioprocess = function(e){
         if(e.inputBuffer.numberOfChannels < 1) return;
         var L = e.inputBuffer.getChannelData(0);
@@ -282,7 +287,7 @@ const INJECT_EXPR = `(function(){
         }catch(err){ audioErr = String(err); }
       };
       asrc.connect(amp); amp.connect(gain); gain.connect(ac.destination);
-      audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:96000 };
+      audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:128000 };
     } catch(e){ audioErr = String(e); }
 
     // 抓帧改用 requestVideoFrameCallback：跟着画面真正呈现的帧走。
