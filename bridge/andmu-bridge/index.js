@@ -43,7 +43,12 @@ function loadConfig() {
     // 旧默认是固定 24 帧，在 12fps 下等于 2 秒 GOP，而分片只有 1 秒，
     // 结果每个分片都从 P 帧开始，播放端必然黑屏/花屏到下一个 IDR。
     keyframeEvery: Number(cfg.keyframe_every || Math.max(1, Math.round(fps * segmentSeconds))),
-    refreshSeconds: Number(cfg.refresh_seconds || 240),
+    // 主动换票间隔（秒），0 = 按需换票（默认）。
+    // 播放器票据 5 分钟过期，但已经起播的页面会继续拉同一路 HLS，实测能跨越票据
+    // 有效期很久。定时强制换票是唯一的「必然中断」来源：换票要关旧页、开新页、
+    // 等 HLS 起播，缺口 20~60 秒。所以默认不主动换，等真的没帧了由看门狗升级到
+    // 整页重建（重建时自然会申请新票据）。
+    refreshSeconds: Number(cfg.refresh_seconds || 0),
     headless: cfg.headless === true || process.env.ANDMU_BRIDGE_HEADLESS === '1',
     streams: Array.isArray(cfg.streams) ? cfg.streams : [],
     account: cfg.account || '',
@@ -688,16 +693,20 @@ async function attachPlayer(device) {
   // 申请 URL、新建标签页过程中焦点可能被其它页面抢走，注入后再置前一次。
   try { await client.send('Page.bringToFront'); } catch { /* ignore */ }
 
-  // 播放器 URL 5 分钟过期，定期重建
-  rec.timer = setInterval(async () => {
-    // 旧的定时器可能还活着（例如流已被替换），必须先确认自己仍是当前那一路，
-    // 否则会把新流停掉再建一条，刷新频率越滚越高。
-    if (state.streams.get(key) !== rec) return;
-    log(`[${key}] 刷新播放器`);
-    await stopStream(key);
-    try { await attachPlayer(device); } catch (e) { log(`[${key}] 刷新失败`, e.message); }
-  }, cfg.refreshSeconds * 1000);
-  rec.timer.unref?.();
+  // 播放器票据 5 分钟过期。默认按需换票（refreshSeconds=0）：只要画面还在出帧，
+  // 就不去动它——定时换票本身必然产生 20~60 秒黑屏，比「票据过期」更伤。
+  // 需要定时换票的场景，在配置里写 refresh_seconds: 240 即可恢复。
+  if (cfg.refreshSeconds > 0) {
+    rec.timer = setInterval(async () => {
+      // 旧的定时器可能还活着（例如流已被替换），必须先确认自己仍是当前那一路，
+      // 否则会把新流停掉再建一条，刷新频率越滚越高。
+      if (state.streams.get(key) !== rec) return;
+      log(`[${key}] 定时换票（每 ${cfg.refreshSeconds}s）`);
+      await stopStream(key);
+      try { await attachPlayer(device); } catch (e) { log(`[${key}] 刷新失败`, e.message); }
+    }, cfg.refreshSeconds * 1000);
+    rec.timer.unref?.();
+  }
 
   // 看门狗：URL 可能提前失效、页面可能卡死，只等 240 秒定时器会让画面长时间黑屏。
   // 策略改成三级：软重启 -> 退避 -> 整页重建，避免「重建风暴」。
