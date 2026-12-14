@@ -109,7 +109,14 @@ async function ensureEdge() {
   if (cfg.headless) args.push('--headless=new', '--disable-gpu');
   args.push(HOME_URL);
   log('启动浏览器', bin, `debug=${cfg.debugPort}`);
-  const proc = spawn(bin, args, { stdio: 'ignore', detached: false });
+  // stderr 不能丢：Chromium 崩溃/被杀只会写 stderr，丢掉就只剩「进程退出」无从定位。
+  const proc = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: false });
+  try {
+    proc.stderr.on('data', d => {
+      const s = String(d).trim();
+      if (s) log('chromium:', s.split('\n').slice(-2).join(' | ').slice(0, 300));
+    });
+  } catch { /* ignore */ }
   proc.on('error', e => log('浏览器启动失败', e.message));
   proc.on('exit', code => log('浏览器进程退出', `code=${code}`));
   state.edgeProc = proc;
@@ -228,12 +235,19 @@ const INJECT_EXPR = `(function(){
     enc.configure({
       codec: 'avc1.42001f', width: v.videoWidth||1280, height: v.videoHeight||720,
       bitrate: BITRATE, framerate: fps,
-      // 清晰度优先用 quality 模式：编码器为每帧做更充分的率失真优化，
-      // 不为了「不掉队」而主动降质。软件编码下 640x360@12fps 开销很小，
-      // 不会因此堆积帧；抓帧节流由下面的 rVFC 泵控制，帧率不受影响。
-      latencyMode: 'quality',
+      // 必须用 realtime：容器里是 headless + --disable-gpu，编码器只能软件编码。
+      // quality 模式会为优化率失真攒帧，队列一积压就越来越慢，最终彻底卡住——
+      // 表现为「注入成功、推十几帧后再无新帧」，看门狗只能反复重建。
+      latencyMode: 'realtime',
       avc: { format: 'annexb' }
     });
+    // 编码队列自保：软件编码（OpenH264）在 bEnableFrameSkip=0 时不会自动跳帧，
+    // 喂进去的帧一旦超过实时吞吐就只能排队，队列越排越长直至彻底卡住。
+    // 注意不要用 enc.state 做判断：编码器进入 closed/error 后若继续返回 true，
+    // 就会永久堵死出帧，宁可让它反复抛错也不要静默停摆。
+    function encBusy(){
+      try{ return enc.encodeQueueSize > 1; }catch(e){ return false; }
+    }
 
     // ---------- 音频：MediaElementSource -> AAC ----------
     // 必须从 HTMLMediaElement 直接取（createMediaElementSource）。
@@ -297,15 +311,52 @@ const INJECT_EXPR = `(function(){
     var n=0, running=true, lastEnc=0, nextAt=0, tick=0, prevAt=0;
     var interval = Math.max(10, 1000/fps);
     var useRVFC = typeof v.requestVideoFrameCallback === 'function';
+    var armed=false, lastPump=0;
+    // 播放器 SDK 在断流重连时会重建 video / 重建播放器 iframe，
+    // 注入持有的旧元素随即失效（isConnected=false、readyState=0），
+    // 而本地 document 里也找不到新元素 —— 泵还在跑却永远 encode 不出帧，
+    // 表现为「注入成功、推十几帧后彻底没有新帧」。这里跨同源 frame 重新绑定。
+    function findVideo(){
+      try{
+        var el = document.querySelector('video');
+        if(el && el.isConnected) return el;
+      }catch(e){}
+      try{
+        var w = window;
+        for(var i=0; i<4 && w.parent && w.parent !== w; i++) w = w.parent;
+        var topDoc = w.document;
+        var found = topDoc.querySelector('video');
+        if(found) return found;
+        var ifs = topDoc.querySelectorAll('iframe');
+        for(var j=0; j<ifs.length; j++){
+          try{
+            var fd = ifs[j].contentDocument;
+            if(!fd) continue;
+            var vv = fd.querySelector('video');
+            if(vv) return vv;
+          }catch(e){}
+        }
+      }catch(e){}
+      return null;
+    }
     function pump(){
       if(!running) return;
+      armed=false; lastPump=performance.now();
       var now = performance.now();
+      // 元素失效就重新绑定，否则页面重连后永久停帧
+      if(!v || !v.isConnected || (v.readyState === 0 && v.currentTime === 0)){
+        var nv = findVideo();
+        if(nv && nv !== v && nv.isConnected) v = nv;
+      }
       // tick = 源帧间隔。用它做半帧容差，否则「源 25fps 想采 12fps」时
       // 简单比较 now-last>=interval 会被取整成 8.3fps，整整掉一档。
       if(prevAt) tick = Math.min(120, Math.max(8, now - prevAt));
       prevAt = now;
       try{
-        if(v.readyState>=2 && !v.paused && now >= nextAt - tick/2){
+        // 严格按「距上次编码是否够一个目标间隔」来喂帧。
+        // 原来用 nextAt - tick/2 的浮动阈值，源帧率高于目标时会被连续满足，
+        // 实测喂到 22.7fps（目标 12fps），编码器不跳帧 → 队列积压 → 卡死。
+        if(v.readyState>=2 && !v.paused && (now - lastEnc) >= interval*0.9 && !encBusy()){
           // 目标时刻按 interval 累加，长期平均才能贴住目标帧率；
           // 长时间停帧后不要追赶补帧，直接把基准拉回当前时刻。
           if(lastEnc && now - lastEnc > interval*3) nextAt = now;
@@ -317,13 +368,20 @@ const INJECT_EXPR = `(function(){
         }
       }catch(e){}
       // 暂停/缓冲时 rVFC 不会再触发，必须退回定时器继续探测，否则永久停摆。
-      if(useRVFC && !v.paused) v.requestVideoFrameCallback(function(){ pump(); });
+      if(useRVFC && !v.paused){ armed=true; v.requestVideoFrameCallback(function(){ pump(); }); }
       else setTimeout(pump, 50);
     }
     pump();
+    // 心跳兜底：标签页被压到后台时 rVFC/rAF 会成段停摆（实测 1.5s 只回调 1 次），
+    // 只靠回调续链会让泵永久停摆，表现为「注入成功但只出十几帧」。
+    var hb = setInterval(function(){
+      if(!running) return;
+      if(armed && performance.now() - lastPump > 600){ armed=false; pump(); }
+    }, 400);
     window.__rgStreamer = {
       stop: function(){
         running=false;
+        try{clearInterval(hb);}catch(e){}
         try{enc.close();}catch(e){}
         try{if(amp){amp.onaudioprocess=null;amp.disconnect();}}catch(e){}
         try{if(gain)gain.disconnect();}catch(e){}
@@ -344,6 +402,19 @@ function fillExpr(expr, values) {
   return expr.replace(/\b(FPS|KEYEVERY|BITRATE)\b/g, k => String(values[k]));
 }
 
+// 关闭历史遗留的播放器标签页：headless 下同一浏览器只有「前台」标签页能出帧，
+// 旧页面既不出帧（VideoFrame 报 Invalid source state）又占 CPU，还会让新页面被压住。
+async function closeStalePlayerTabs(keepId) {
+  try {
+    const targets = await listTargets(cfg.debugPort);
+    for (const t of targets) {
+      if (t.type !== 'page' || t.id === keepId) continue;
+      if (!(t.url || '').includes('/websdk/player/')) continue;
+      await closeTarget(cfg.debugPort, t.id);
+    }
+  } catch { /* ignore */ }
+}
+
 async function attachPlayer(device) {
   const key = safeKey(device.mac || device.camId);
   // 同一路重复 attach 会泄漏旧的标签页、CDP 连接、定时器和 HLSWriter：
@@ -359,12 +430,17 @@ async function attachPlayer(device) {
   }
   log(`[${key}] 播放器 URL 已申请`);
   const target = await createTarget(cfg.debugPort, playerURL);
+  await closeStalePlayerTabs(target.id);
   const client = await new CDPClient(target.webSocketDebuggerUrl, key).connect();
   const contexts = [];
   client.on('Runtime.executionContextCreated', p => contexts.push(p.context));
 
   await client.send('Runtime.enable');
   await client.send('Page.enable');
+  // headless 下只有「前台」标签页能收到 BeginFrame：被首页等标签页压住时
+  // requestVideoFrameCallback / requestAnimationFrame 会直接停摆（实测 1.5s 仅 1 次），
+  // 抓帧泵的续链随之断掉——表现为注入成功却只出十几帧就再无新帧。
+  try { await client.send('Page.bringToFront'); } catch { /* ignore */ }
   await client.send('Runtime.addBinding', { name: '__rgPush' });
 
   // go2rtc 的 HLS 读取器是从播放列表里最旧的分片开始顺序读的，
@@ -429,6 +505,9 @@ async function attachPlayer(device) {
     log(`[${key}]`, rec.error);
   }
 
+  // 申请 URL、新建标签页过程中焦点可能被其它页面抢走，注入后再置前一次。
+  try { await client.send('Page.bringToFront'); } catch { /* ignore */ }
+
   // 播放器 URL 5 分钟过期，定期重建
   rec.timer = setInterval(async () => {
     // 旧的定时器可能还活着（例如流已被替换），必须先确认自己仍是当前那一路，
@@ -457,6 +536,14 @@ async function attachPlayer(device) {
     try { await attachPlayer(device); } catch (e) { log(`[${key}] 重建失败`, e.message); }
   }, 5000);
   rec.watchdog.unref?.();
+
+  // 焦点可能被首页标签页或用户操作抢走，被压住的标签页会立刻停止出帧。
+  // 每 5 秒把播放器页置前一次，成本极低，能挡住绝大多数「跑到一半没帧」。
+  rec.frontTimer = setInterval(() => {
+    if (state.streams.get(key) !== rec) return;
+    client.send('Page.bringToFront').catch(() => {});
+  }, 5000);
+  rec.frontTimer.unref?.();
 }
 
 async function stopStream(key) {
@@ -464,6 +551,7 @@ async function stopStream(key) {
   if (!rec) return;
   if (rec.timer) clearInterval(rec.timer);
   if (rec.watchdog) clearInterval(rec.watchdog);
+  if (rec.frontTimer) clearInterval(rec.frontTimer);
   try { await rec.client.evaluate('window.__rgStreamer && window.__rgStreamer.stop()'); } catch { /* ignore */ }
   rec.client.close();
   await closeTarget(cfg.debugPort, rec.targetId);
@@ -602,6 +690,12 @@ async function main() {
     log('启动采集失败（服务继续运行）', e.message);
   }
 }
+
+// 桥接是长跑进程：任何一处未捕获异常/未处理拒绝都会让 Node 直接退出，
+// 表现为「插件未运行，已由巡检重新拉起」反复重启，采集刚要稳定就被掐断。
+// 这里兜住并记录，宁可带伤继续跑也不要整进程崩掉。
+process.on('uncaughtException', e => log('未捕获异常（保持运行）:', (e && e.stack) || String(e)));
+process.on('unhandledRejection', e => log('未处理拒绝（保持运行）:', (e && e.stack) || String(e)));
 
 process.on('SIGINT', async () => {
   for (const key of [...state.streams.keys()]) await stopStream(key);
