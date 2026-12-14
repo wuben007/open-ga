@@ -59,7 +59,8 @@ const state = {
   startedAt: Date.now(),
   devices: [],
   streams: new Map(), // key -> { writer, client, targetId, timer, status, cfg }
-  edgeProc: null
+  edgeProc: null,
+  server: null
 };
 
 function log(...args) {
@@ -87,11 +88,27 @@ function findEdge(explicit) {
   throw new Error('未找到可用浏览器：发布包内应包含 chromium/ 目录；若使用源码运行请安装 Edge 或 Chrome');
 }
 
+// 找出所有正在使用本项目 profile 的浏览器进程（按 /proc 命令行匹配）。
+// 只有 Linux 容器能这么做；Windows/macOS 上直接返回空数组，退化为原来的行为。
+function chromiumPids() {
+  const pids = [];
+  try {
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(d)) continue;
+      let cl = '';
+      try { cl = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8'); } catch { continue; }
+      if (cl.includes(cfg.userDataDir)) pids.push(Number(d));
+    }
+  } catch { /* 非 Linux，忽略 */ }
+  return pids;
+}
+
 // 清掉上一次异常退出留下的 profile 单实例锁。
 // 容器重建后 hostname（就是容器 ID）变了，锁文件里还记着旧容器的 hostname 与 pid，
 // Chromium 认定「profile 被另一台机器上的进程占用」，会直接退出（exit code 21），
 // 调试端口永远起不来，表现为「重启容器后再也取不到流」。
-// 只有调试端口没在监听（说明本机确实没有活着的实例）才会走到这里，删锁是安全的。
+// 但前提是确实没有活着的实例：如果有，删锁会放进来第二个 chromium，
+// 两个进程抢同一个 profile，播放器页互相抢焦点，帧率直接掉到个位数。
 function clearStaleProfileLock() {
   for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
     try { fs.rmSync(path.join(cfg.userDataDir, name), { force: true }); } catch { /* ignore */ }
@@ -102,6 +119,15 @@ async function ensureEdge() {
   if (await waitDebugPort(cfg.debugPort, 800)) return;
   const bin = findEdge(cfg.edgeBin);
   fs.mkdirSync(cfg.userDataDir, { recursive: true });
+  // 调试端口没在监听，但仍有 chromium 挂在这个 profile 上：那是上一次异常退出
+  // 留下的孤儿（或者被 supervisor 杀掉了父进程但没连带子进程）。
+  // 先清掉它们再删锁，否则新建的实例会和孤儿抢同一个 profile，帧率掉到个位数。
+  const strays = chromiumPids();
+  if (strays.length) {
+    log(`清理残留浏览器进程 ${strays.length} 个（调试端口未就绪）`);
+    for (const pid of strays) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+    await new Promise(r => setTimeout(r, 800));
+  }
   clearStaleProfileLock();
   const args = [
     `--remote-debugging-port=${cfg.debugPort}`,
@@ -868,7 +894,7 @@ function startHTTP() {
 }
 
 async function main() {
-  startHTTP();
+  state.server = startHTTP();
   try {
     await startAll();
   } catch (e) {
@@ -878,9 +904,26 @@ async function main() {
   }
 }
 
-process.on('SIGINT', async () => {
-  for (const key of [...state.streams.keys()]) await stopStream(key);
+// 退出时尽快让出 1985 端口。父进程（rg）杀掉插件后 3 秒内发现端口还被占用，
+// 就会判定「端口被占用」并退避 2 分钟才重试——一次普通重启被放大成两分钟空档。
+// 这里收到信号就立刻停流、关监听、退出；最坏 2.5 秒强制退出兜底。
+let shuttingDown = false;
+async function shutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`收到 ${sig}，正在退出`);
+  const hard = setTimeout(() => process.exit(0), 2500);
+  hard.unref?.();
+  try {
+    for (const key of [...state.streams.keys()]) await stopStream(key);
+  } catch { /* ignore */ }
+  try { state.server?.close(); } catch { /* ignore */ }
+  // 浏览器是我们起的子进程，跟着一起收掉，避免留下占着 profile 的孤儿
+  try { state.edgeProc?.kill('SIGKILL'); } catch { /* ignore */ }
   process.exit(0);
-});
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 main();
