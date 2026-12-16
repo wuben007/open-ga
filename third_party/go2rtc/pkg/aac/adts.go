@@ -18,6 +18,16 @@ func ADTSToCodec(b []byte) *core.Codec {
 		return nil
 	}
 
+	// OHS patch: reject corrupted ADTS headers.
+	// A valid frame length = ADTSHeaderSize(7) + raw AAC payload, and must not
+	// exceed the buffer actually delivered. HLS probe may read a half-written
+	// TS segment; the random bytes can accidentally pass IsADTS() (ff fX) but
+	// carry a bogus sample rate index (e.g. 11 -> 8000Hz). Such a frame would
+	// permanently lock the producer codec to the wrong sample rate.
+	if frameLen := ReadADTSSize(b); frameLen < ADTSHeaderSize || int(frameLen) > len(b) {
+		return nil
+	}
+
 	// 2. Decode ADTS params
 	// https://wiki.multimedia.cx/index.php/ADTS
 	rd := bits.NewReader(b)

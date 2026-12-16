@@ -81,11 +81,21 @@ func (c *Producer) probe() error {
 		}
 
 		// check if we wait this type
-		if i := bytes.IndexByte(waitType, pkt.PayloadType); i < 0 {
+		i := bytes.IndexByte(waitType, pkt.PayloadType)
+		if i < 0 {
 			continue
-		} else {
-			waitType = append(waitType[:i], waitType[i+1:]...)
 		}
+
+		// OHS patch: during probe, skip corrupted AAC frames instead of
+		// locking the producer codec to a bogus sample rate. A half-written
+		// HLS segment can yield random bytes that pass IsADTS() but decode
+		// to the wrong rate (e.g. 8000Hz). Keep waitType intact so a later,
+		// valid AAC frame determines the codec.
+		if pkt.PayloadType == StreamTypeAAC && aac.RTPToCodec(pkt.Payload) == nil {
+			continue
+		}
+
+		waitType = append(waitType[:i], waitType[i+1:]...)
 
 		switch pkt.PayloadType {
 		case StreamTypeMetadata:

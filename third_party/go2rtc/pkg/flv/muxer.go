@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 
+	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/flv/amf"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
@@ -68,10 +69,20 @@ func (m *Muxer) GetInit() []byte {
 		case core.CodecAAC:
 			s := core.Between(codec.FmtpLine, "config=", ";")
 			config, _ := hex.DecodeString(s)
-			// fmtp 里 config= 为空时，AAC sequence header 会是空的，ZLMediaKit
-			// 会报 "Invalid adts config" 并立即断开推流。按采样率/声道构造 ASC 兜底。
+			// OHS patch: if the producer codec was not ready when this consumer
+			// attached, FmtpLine has no config and ZLM aborts the RTMP session with
+			// "Invalid adts config" (dumpAacConfig -1). Synthesize a valid ASC from
+			// the codec params so the sequence header is always well-formed.
 			if len(config) == 0 {
-				config = encodeAACConfig(codec.ClockRate, codec.Channels)
+				rate := codec.ClockRate
+				if rate == 0 {
+					rate = 16000
+				}
+				ch := codec.Channels
+				if ch == 0 {
+					ch = 1
+				}
+				config = aac.EncodeConfig(aac.TypeAACLC, rate, ch, false)
 			}
 			audio := append(encodeAVData(codec, 0), config...)
 			b = append(b, EncodeTag(TagAudio, 0, audio)...)
@@ -176,22 +187,4 @@ func encodeAVData(codec *core.Codec, isFrame byte) []byte {
 	}
 
 	return nil
-}
-
-// encodeAACConfig 按采样率/声道生成 AAC-LC 的 AudioSpecificConfig（2 字节）。
-func encodeAACConfig(clockRate uint32, channels uint8) []byte {
-	sampleRates := []uint32{96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350}
-	idx := 3 // 默认 48000
-	for i, v := range sampleRates {
-		if v == clockRate {
-			idx = i
-			break
-		}
-	}
-	ch := int(channels)
-	if ch < 1 || ch > 7 {
-		ch = 2
-	}
-	v := (2 << 11) | (idx << 7) | (ch << 3) // AAC-LC=2, freq idx, channels
-	return []byte{byte(v >> 8), byte(v)}
 }

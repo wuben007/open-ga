@@ -7,8 +7,14 @@ go2rtc v1.9.12
 
 go2rtc 源码以本地 Go module 形式存放于 third_party/go2rtc/，
 在构建时被静态编译进 rg 可执行文件，运行时无需外部依赖。
-原始源码未作功能性修改；rgbridge/ 目录为 RG 增加的桥接层，
-用于在 RG 进程内初始化 go2rtc 各模块并暴露流管理 API。
+RG 对 go2rtc 做了以下功能性修改（MIT 许可允许）：
+  1. pkg/aac/adts.go：ADTSToCodec() 增加 frame_length 合法性校验，拒绝半写分片里的假 ADTS 头，
+     避免把 AAC 采样率误锁到 8000Hz。
+  2. pkg/mpegts/producer.go：probe() 遇到坏 AAC 帧跳过并继续等好帧，确保锁定到合法 codec。
+  3. pkg/flv/muxer.go：GetInit() 在 AAC config 为空时用 aac.EncodeConfig 兜底生成合法 ASC，
+     消除 ZLM "Invalid adts config" 断连。
+
+rgbridge/ 目录为 RG 增加的桥接层，用于在 RG 进程内初始化 go2rtc 各模块并暴露流管理 API。
 
 --- go2rtc MIT License 全文 ---
 

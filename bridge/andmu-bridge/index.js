@@ -302,72 +302,47 @@ const INJECT_EXPR = `(function(){
       avc: { format: 'annexb' }
     });
 
-    // ---------- 音频：MediaElementSource -> AAC ----------
-    // 必须从 HTMLMediaElement 直接取（createMediaElementSource）。
+    // ---------- 音频：MediaElementSource -> PCM -> Node 端 ffmpeg 编 AAC ----------
+    // Linux 版 Chromium/Chrome 都不带 WebCodecs 的 AAC 编码器（实测 isConfigSupported
+    // 返回 false，MediaRecorder(audio/mp4) 里装的其实是 Opus），所以改走 PCM 路线：
+    // 浏览器只负责从 video 元素抓原始 PCM，降采样到 16kHz 单声道后经 CDP 推给 Node，
+    // 由 Node 端的 ffmpeg 编码成 AAC 再封装进 TS。
     // 关键：浏览器启动参数绝不能带 --mute-audio，否则音频图静音、抓到全 0 PCM。
-    // 扬声器外放用下面的 GainNode(gain=0) 静音，不影响采集。
-    // WebCodecs 输出 raw AAC（无 ADTS 头），desc 是 AudioSpecificConfig，
-    // Node 端会据此补 ADTS 头再封装进 TS。
-    //
-    // 【坑】开源 Chromium 不带 AAC 编码器，AudioEncoder.isConfigSupported 直接返回
-    // false，configure 之后编码器立刻进入 closed 状态，每次 encode 都抛
-    // "Cannot call 'encode' on a closed codec" —— 只在日志里表现为 audio_frames=0。
-    // 上层会先探测能力再把 AUDIO 传进来，不支持就不建编码器。
-    //
-    // 但注意：即使不编音频，这条音频图也必须保留。createMediaElementSource 会把
-    // 元素的声音从「默认输出设备」接管到音频图里；一旦不接管，声音就去开容器里
-    // 那个假声卡（pcm null 没有时钟），媒体管线被拖住，video 直接 paused、只偶尔
-    // 蹦一帧——实测去掉这层后帧率从 12fps 掉到 0.3fps。
-    var aenc=null, ac=null, amp=null, asrc=null, gain=null, audioErr='', audioCfg=null;
-    var audioHits=0, audioEncoded=0;
+    // 必须用 gain=0 静音扬声器（不影响采集）。
+    // 音频图本身必须保留：createMediaElementSource 会把元素声音接管到音频图里，
+    // 一旦不接管，声音涌向容器里那个假声卡（无时钟），媒体管线被拖住，video 停帧。
+    var ac=null, amp=null, asrc=null, gain=null, audioErr='', audioCfg=null;
+    var audioHits=0, audioPushed=0;
     try {
       ac = new AudioContext({ sampleRate: 48000 });
-      // headless 容器里通常没有音频输出设备，AudioContext 会停在 suspended，
-      // 此时 ScriptProcessor 节点不会被拉取，onaudioprocess 永远不触发，
-      // 表现为「注入成功但 audio_frames=0」。这里主动 resume 一次。
       if (ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
       asrc = ac.createMediaElementSource(v);
       amp = ac.createScriptProcessor(4096, 2, 2);
-      // 用 gain=0 静音扬声器：AudioContext 音频图仍正常渲染（采集有信号），
-      // 但输出到设备前被衰减为 0，不会外放声音。替代 --mute-audio。
       gain = ac.createGain(); gain.gain.value = 0;
-      if (AUDIO) aenc = new AudioEncoder({
-        output: function(chunk, meta){
-          var buf = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(buf);
-          var desc='';
-          if(meta.decoderConfig && meta.decoderConfig.description){
-            var dd=new Uint8Array(meta.decoderConfig.description);
-            var ds=''; for(var j=0;j<dd.length;j++) ds+=String.fromCharCode(dd[j]);
-            desc=btoa(ds);
-          }
-          if(window.__rgPush) enqueue([1, toB64(buf), chunk.timestamp/1000000,
-            (chunk.duration||0)/1000000, desc], buf.length);
-          chunk.close();
-        },
-        error: function(e){ audioErr = String(e); }
-      });
-      if (AUDIO) aenc.configure({ codec:'mp4a.40.2', sampleRate:48000, numberOfChannels:2, bitrate:128000 });
+      // 48kHz 立体声 -> 16kHz 单声道：每 3 个采样取 1 个并做简单平均（抗混叠）。
+      // 16kHz 单声道 f32le = 32KB/s，base64 后约 43KB/s，CDP 通道压力可控。
       amp.onaudioprocess = function(e){
         audioHits++;
-        if(!AUDIO) return;   // 不支持 AAC 时音频图只当「哑负载」，不编不传
-        if(e.inputBuffer.numberOfChannels < 1) return;
-        var L = e.inputBuffer.getChannelData(0);
-        var R = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : L;
-        var planar = new Float32Array(L.length*2);
-        planar.set(L, 0); planar.set(R, L.length);
         try {
-          var ad = new AudioData({
-            format:'f32-planar', sampleRate:48000, numberOfFrames:L.length,
-            numberOfChannels:2, timestamp: Math.round(performance.now()*1000), data:planar
-          });
-          aenc.encode(ad); ad.close(); audioEncoded++;
+          if(e.inputBuffer.numberOfChannels < 1) return;
+          var L = e.inputBuffer.getChannelData(0);
+          var R = e.inputBuffer.numberOfChannels > 1 ? e.inputBuffer.getChannelData(1) : L;
+          var n = Math.floor(L.length/3);
+          if(n < 1) return;
+          var pcm = new Uint8Array(n*4);
+          var dv = new DataView(pcm.buffer);
+          for(var i=0;i<n;i++){
+            var s = (L[i*3] + L[i*3+1] + L[i*3+2] + R[i*3] + R[i*3+1] + R[i*3+2]) / 6;
+            dv.setFloat32(i*4, s, true);   // little-endian f32
+          }
+          // type=2: PCM 帧；ts 用 performance.now()/1000（秒），与视频同基准
+          if(window.__rgPush) enqueue([2, toB64(pcm), performance.now()/1000], pcm.length);
+          audioPushed++;
         }catch(err){ audioErr = String(err); }
       };
       asrc.connect(amp); amp.connect(gain); gain.connect(ac.destination);
-      if (AUDIO) audioCfg = { codec:'mp4a.40.2', sampleRate:48000, channels:2, bitrate:128000 };
+      audioCfg = { codec:'aac', sampleRate:16000, channels:1, via:'ffmpeg-pcm', bitrate:32000 };
     } catch(e){ audioErr = String(e); }
-    if (!AUDIO && !audioErr) audioErr = '当前 Chromium 未内置 AAC 编码器，已跳过音频（视频正常）';
     // 音频可能因为源「没有音轨/暂时静音」而一直不出帧，把 ac 拉起来再试一次
     if (ac && ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
 
@@ -477,7 +452,6 @@ const INJECT_EXPR = `(function(){
         try{if(amp){amp.onaudioprocess=null;amp.disconnect();}}catch(e){}
         try{if(gain)gain.disconnect();}catch(e){}
         try{if(asrc)asrc.disconnect();}catch(e){}
-        try{if(aenc)aenc.close();}catch(e){}
         try{if(ac)ac.close();}catch(e){}
       },
       // 诊断用：外部可以读数确认「泵是否还在正常节奏上」
@@ -486,7 +460,7 @@ const INJECT_EXPR = `(function(){
           queueSize: enc.encodeQueueSize, batches: sentBatches, items: sentItems,
           queued: queue.length, rs: v.readyState, paused: v.paused,
           ct: Math.round(v.currentTime*100)/100,
-          audioHits: audioHits, audioEncoded: audioEncoded,
+          audioHits: audioHits, audioPushed: audioPushed,
           audioErr: audioErr, audioState: ac ? ac.state : 'none',
           muted: v.muted, volume: v.volume };
       }
@@ -533,14 +507,99 @@ async function closeStalePlayerTabs(keepId) {
   } catch { /* ignore */ }
 }
 
+// 16kHz 单声道 AAC-LC 的 AudioSpecificConfig：aot=2(LC) srIdx=8(16k) ch=1
+// （tsmux.parseASC 解析 0x14 0x10 -> profile=1, srIndex=8, channels=1）
+// 16kHz 单声道 AAC-LC 的 AudioSpecificConfig：AOT=2(5bit) | srIdx=8(4bit,16000) | ch=1(4bit)
+// 位串 00010 1000 0001 -> 0x14 0x08。（0x14 0x10 是 16k 双声道，和 ffmpeg -ac 1 的实际帧不匹配，
+// 会让解码器报 channel element not allocated / 采样率乱掉。）
+const ASC_16K_MONO = Buffer.from([0x14, 0x08]);
+const AAC_FRAME_DUR = 1024 / 16000;   // AAC-LC 每帧 1024 采样 @16k = 0.064s
+
+// 为一路流创建常驻 ffmpeg：stdin 收 f32le 16k mono PCM，stdout 出 ADTS AAC。
+// stdout 边读边拆 ADTS 帧（同步字 0xFFF1），剥掉 7 字节头后送入 TSMuxer。
+// pts 用「首帧输出时刻 + 帧序号×帧时长」推算，避免依赖 ffmpeg 输出时间戳。
+function createPcmEncoder(rec) {
+  let ff;
+  try {
+    ff = spawn('ffmpeg', [
+      '-y', '-loglevel', 'error',
+      '-f', 'f32le', '-ar', '16000', '-ac', '1', '-i', 'pipe:0',
+      '-c:a', 'aac', '-b:a', '32k', '-ar', '16000', '-ac', '1',
+      '-f', 'adts', 'pipe:1'
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (e) {
+    log('ffmpeg 启动失败', e.message);
+    return null;
+  }
+  let basePts = null;      // 首个 AAC 帧的 pts（秒，与视频同基准）
+  let frames = 0;
+  let acc = Buffer.alloc(0);
+  let alive = true;
+  // 时基对齐：视频 pts 来自浏览器 performance.now()（页面加载起算的相对秒），
+  // 音频原来用 Node 的 Date.now()/1000（Unix 纪元秒），两条时间轴差十几个数量级。
+  // TSMuxer 按 pts 排序后音频全被排到视频后面，HLSWriter 用 pts 差判断关键帧
+  // 切分也全乱（3s 强制切片 / 单帧碎片），go2rtc 从段首取 SPS 时还常拿到 P 帧。
+  // 这里用浏览器随 PCM 帧送来的页面时钟 ts 与本地墙钟做一次映射，把音频拉回页面时基。
+  let clockShift = null;   // 页面时钟秒 - 本机墙钟秒
+
+  ff.stdout.on('data', chunk => {
+    acc = Buffer.concat([acc, chunk]);
+    // 逐帧解析 ADTS：同步字 0xFF 0xF1(L)，frameLength 在头第 3~5 字节
+    while (acc.length >= 7) {
+      if (acc[0] !== 0xff || (acc[1] & 0xf0) !== 0xf0) {
+        // 丢弃到下一个同步字
+        let skip = 1;
+        while (skip < acc.length - 1 && !(acc[skip] === 0xff && (acc[skip + 1] & 0xf0) === 0xf0)) skip++;
+        acc = acc.subarray(skip);
+        continue;
+      }
+      const flen = ((acc[3] & 0x03) << 11) | (acc[4] << 3) | ((acc[5] & 0xe0) >> 5);
+      if (flen < 7 || flen > 8192) { acc = acc.subarray(2); continue; }
+      if (acc.length < flen) break;   // 半帧，等下次
+      const raw = Buffer.from(acc.subarray(7, flen));
+      if (basePts === null) {
+        // 页面当前时间 ≈ 本机墙钟 + clockShift；减去编码缓冲延迟
+        basePts = Date.now() / 1000 + (clockShift === null ? 0 : clockShift) - 0.2;
+      }
+      const pts = basePts + frames * AAC_FRAME_DUR;
+      try { rec.writer.pushAudio({ data: raw, pts, dur: AAC_FRAME_DUR, desc: ASC_16K_MONO }); } catch (e) {}
+      frames++;
+      rec.audioFrames = frames;
+      acc = acc.subarray(flen);
+    }
+  });
+  let errTail = '';
+  ff.stderr.on('data', d => { errTail = (errTail + d.toString()).slice(-2000); rec.audioErr = errTail; });
+  ff.on('error', e => { alive = false; rec.audioErr = 'ffmpeg: ' + e.message; });
+  ff.on('exit', code => { alive = false; if (code !== 0 && code !== null) rec.audioErr = 'ffmpeg exit=' + code + ' ' + errTail; });
+
+  return {
+    write(pcm, pts) {
+      if (clockShift === null && Number.isFinite(pts) && pts > 0 && pts < 1e7) {
+        clockShift = pts - Date.now() / 1000;
+      }
+      if (alive && ff.stdin.writable) { try { ff.stdin.write(pcm); } catch (e) {} }
+    },
+    stop() {
+      alive = false;
+      try { ff.stdin.end(); } catch (e) {}
+      try { ff.kill('SIGTERM'); } catch (e) {}
+    }
+  };
+}
+
 // 把一条帧记录写进 HLS 写入器。数组格式见 INJECT_EXPR 里的 enqueue()：
-//   视频 [0, b64, ts, key?1:0]   音频 [1, b64, ts, dur, desc]
+//   视频 [0, b64, ts, key?1:0]   音频PCM [2, b64, ts]   旧AAC [1, b64, ts, dur, desc]
 function pushItem(rec, it) {
   if (!Array.isArray(it) || !it[1]) return;
   const buf = Buffer.from(it[1], 'base64');
   const pts = Number(it[2]) || Date.now() / 1000;
-  if (it[0] === 1) {
-    // AAC 音频帧：desc 是首个 chunk 携带的 AudioSpecificConfig
+  if (it[0] === 2) {
+    // PCM 帧：交给该流的常驻 ffmpeg 编成 AAC（输出在 stdout 回调里入 writer）。
+    // 注意这里要把浏览器页面时钟的 ts 一起传进去校准时基，不能用默认的 Date.now()。
+    if (rec.pcmEnc) rec.pcmEnc.write(buf, Number(it[2]));
+  } else if (it[0] === 1) {
+    // 兼容旧 WebCodecs AAC 帧：desc 是 AudioSpecificConfig
     rec.writer.pushAudio({
       data: buf, pts, dur: Number(it[3]) || 0.021333,
       desc: it[4] ? Buffer.from(it[4], 'base64') : null
@@ -556,10 +615,10 @@ async function injectEncoder(client, contexts, tries = 90) {
     const cands = contexts.filter(c => (c.origin || '').includes('andmu') && c.auxData?.isDefault);
     for (const c of cands) {
       try {
-        const audio = await probeAac(client, c.id);
+        // PCM 路线不依赖浏览器 AAC 编码器，无需 probeAac，直接注入。
         const r = await client.evaluate(fillExpr(INJECT_EXPR, {
           FPS: cfg.fps, KEYEVERY: cfg.keyframeEvery, BITRATE: cfg.bitrate,
-          AUDIO: audio ? 1 : 0
+          AUDIO: 1
         }), c.id);
         const info = typeof r === 'string' ? JSON.parse(r) : r;
         if (info?.ok) return { ok: true, info };
@@ -646,7 +705,9 @@ async function attachPlayer(device) {
   const writer = new HLSWriter(cfg.hlsDir, key, cfg.segmentSeconds, cfg.keepSegments);
   const rec = { writer, client, targetId: target.id, device, status: 'starting', error: '',
     timer: null, watchdog: null, audioErr: '', lastFrame: 0, createdAt: Date.now(),
-    contexts, restarts: 0, lastRestartAt: 0, recovering: false };
+    contexts, restarts: 0, lastRestartAt: 0, recovering: false, audioFrames: 0, pcmEnc: null };
+  // PCM -> AAC 编码器：一路流一个常驻 ffmpeg 子进程
+  rec.pcmEnc = createPcmEncoder(rec);
   state.streams.set(key, rec);
 
   client.on('Runtime.bindingCalled', p => {
@@ -778,6 +839,7 @@ async function stopStream(key) {
   try { await rec.client.evaluate('window.__rgStreamer && window.__rgStreamer.stop()'); } catch { /* ignore */ }
   rec.client.close();
   await closeTarget(cfg.debugPort, rec.targetId);
+  try { rec.pcmEnc && rec.pcmEnc.stop(); } catch { /* ignore */ }
   try { rec.writer.flush(); } catch { /* ignore */ }
   state.streams.delete(key);
 }
